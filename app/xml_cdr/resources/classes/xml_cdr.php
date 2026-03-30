@@ -731,6 +731,32 @@ class xml_cdr {
 					$this->array[$key][0]['extension_uuid']   = $extension_uuid;
 					unset($parameters);
 				}
+				if (empty($this->array[$key][0]['extension_uuid']) && isset($domain_uuid) && isset($xml->variables->initial_cid_num)) {
+					$initial_cid_num = urldecode($xml->variables->initial_cid_num);
+					if (!empty($initial_cid_num)) {
+						$sql                           = "select extension_uuid from v_extensions ";
+						$sql                           .= "where domain_uuid = :domain_uuid ";
+						$sql                           .= "and (extension = :initial_cid_num or number_alias = :initial_cid_num) ";
+						$parameters['domain_uuid']     = $domain_uuid;
+						$parameters['initial_cid_num'] = $initial_cid_num;
+						$extension_uuid                = $this->database->select($sql, $parameters, 'column');
+						$this->array[$key][0]['extension_uuid'] = $extension_uuid;
+						unset($parameters);
+					}
+				}
+				if (empty($this->array[$key][0]['extension_uuid']) && isset($domain_uuid) && isset($xml->variables->accountcode)) {
+					$accountcode = urldecode($xml->variables->accountcode);
+					if (!empty($accountcode)) {
+						$sql                           = "select extension_uuid from v_extensions ";
+						$sql                           .= "where domain_uuid = :domain_uuid ";
+						$sql                           .= "and (extension = :accountcode or number_alias = :accountcode) ";
+						$parameters['domain_uuid']     = $domain_uuid;
+						$parameters['accountcode']     = $accountcode;
+						$extension_uuid                = $this->database->select($sql, $parameters, 'column');
+						$this->array[$key][0]['extension_uuid'] = $extension_uuid;
+						unset($parameters);
+					}
+				}
 			}
 
 			//misc

@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(find /c/Users/Samiul/Music/Pbx-soft/fusionpbx -type f -name *.py)",
+      "Bash(find /c/Users/Samiul/Music/Pbx-soft/fusionpbx -type f \\\\\\(-name *import* -o -name *xml* \\\\\\))",
+      "Bash(grep -E \"\\\\.\\(php|py|sql|js\\)$\")",
+      "Bash(grep -r domain_name /c/Users/Samiul/Music/Pbx-soft/fusionpbx --include=*.php --include=*.py)",
+      "Bash(grep -r domain_name.*=.*'' ' C:UsersSamiulMusicPbx-softfusionpbx --include=*.php)",
+      "Bash(find C:UsersSamiulMusicPbx-softfusionpbx -name *.php -type f)",
+      "Bash(xargs grep:*)",
+      "Bash(grep -r \".*domain_name.*$\\\\|domain_name.*$.*\" C:UsersSamiulMusicPbx-softfusionpbx --include=*.php)"
+    ]
+  }
+}

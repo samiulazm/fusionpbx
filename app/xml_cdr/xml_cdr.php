@@ -139,7 +139,7 @@
 
 //get the extensions
 	if ($permission['xml_cdr_search_extension']) {
-		$sql = "select extension_uuid, extension, number_alias from v_extensions ";
+		$sql = "select extension_uuid, extension, number_alias, description from v_extensions ";
 		$sql .= "where domain_uuid = :domain_uuid ";
 		if (!$permission['xml_cdr_domain'] && is_array($extension_uuids) && @sizeof($extension_uuids != 0)) {
 			$sql .= "and extension_uuid in ('".implode("','",$extension_uuids)."') "; //only show the user their extensions
@@ -398,7 +398,11 @@
 			if (is_array($extensions) && @sizeof($extensions) != 0) {
 				foreach ($extensions as $row) {
 					$selected = ($row['extension_uuid'] == $extension_uuid) ? "selected" : null;
-					echo "		<option value='".escape($row['extension_uuid'])."' ".escape($selected).">".((is_numeric($row['extension'])) ? escape($row['extension']) : escape($row['number_alias'])." (".escape($row['extension']).")")."</option>";
+					$label = is_numeric($row['extension']) ? $row['extension'] : $row['number_alias']." (".$row['extension'].")";
+					if (!empty($row['description'])) {
+						$label .= " - ".$row['description'];
+					}
+					echo "		<option value='".escape($row['extension_uuid'])."' ".escape($selected).">".escape($label)."</option>";
 				}
 			}
 			echo "			</select>\n";

@@ -67,7 +67,7 @@
 	$ring_group_uuid = "";
 
 //get the list of extensions
-	$sql = "select extension_uuid, extension, number_alias from v_extensions ";
+	$sql = "select extension_uuid, extension, number_alias, description from v_extensions ";
 	$sql .= "where domain_uuid = :domain_uuid ";
 	$sql .= "order by extension asc, number_alias asc ";
 	$parameters['domain_uuid'] = $_SESSION['domain_uuid'];
@@ -192,7 +192,11 @@
 		if (is_array($extensions) && @sizeof($extensions) != 0) {
 			foreach ($extensions as $row) {
 				$selected = (!empty($caller_extension_uuid) && $row['extension_uuid'] == $caller_extension_uuid) ? "selected" : null;
-				echo "			<option value='".escape($row['extension_uuid'])."' ".escape($selected).">".((is_numeric($row['extension'])) ? escape($row['extension']) : escape($row['number_alias'])." (".escape($row['extension']).")")."</option>";
+				$label = is_numeric($row['extension']) ? $row['extension'] : $row['number_alias']." (".$row['extension'].")";
+				if (!empty($row['description'])) {
+					$label .= " - ".$row['description'];
+				}
+				echo "			<option value='".escape($row['extension_uuid'])."' ".escape($selected).">".escape($label)."</option>";
 			}
 		}
 		unset($sql, $parameters, $extensions, $row, $selected);

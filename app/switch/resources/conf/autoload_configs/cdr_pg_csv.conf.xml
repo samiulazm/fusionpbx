@@ -21,6 +21,7 @@
     <field var="uuid"/>
     <field var="domain-uuid column=domain_uuid"/>
     <field var="domain_name"/>
+    <field var="extension_uuid"/>
     <field var="accountcode"/>
     <field var="direction"/>
     <field var="default_language"/>

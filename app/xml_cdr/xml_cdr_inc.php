@@ -310,8 +310,8 @@
 	$sql = "select \n";
 	$sql .= "c.domain_uuid, \n";
 	$sql .= "c.sip_call_id, \n";
-	$sql .= "e.extension, \n";
-	$sql .= "e.effective_caller_id_name as extension_name, \n";
+	$sql .= "coalesce(e.extension, e_accountcode.extension) as extension, \n";
+	$sql .= "coalesce(e.effective_caller_id_name, e_accountcode.effective_caller_id_name) as extension_name, \n";
 	$sql .= "c.start_stamp, \n";
 	$sql .= "c.end_stamp, \n";
 	$sql .= "to_char(timezone(:time_zone, start_stamp), 'DD Mon YYYY') as start_date_formatted, \n";
@@ -370,6 +370,7 @@
 	}
 	$sql .= "from v_xml_cdr as c \n";
 	$sql .= "left join v_extensions as e on e.extension_uuid = c.extension_uuid \n";
+	$sql .= "left join v_extensions as e_accountcode on e_accountcode.domain_uuid = c.domain_uuid and c.extension_uuid is null and c.accountcode is not null and (e_accountcode.extension = c.accountcode or e_accountcode.number_alias = c.accountcode) \n";
 	$sql .= "inner join v_domains as d on d.domain_uuid = c.domain_uuid \n";
 	if (!empty($_REQUEST['show']) && $_REQUEST['show'] == "all" && $permission['xml_cdr_all']) {
 		$sql .= "where true \n";
@@ -380,7 +381,7 @@
 	}
 	if (!$permission['xml_cdr_domain']) { //only show the user their calls
 		if (isset($extension_uuids) && is_array($extension_uuids) && @sizeof($extension_uuids)) {
-			$sql .= "and (c.extension_uuid = '".implode("' or c.extension_uuid = '", $extension_uuids)."') \n";
+			$sql .= "and ((c.extension_uuid = '".implode("' or c.extension_uuid = '", $extension_uuids)."') or (e_accountcode.extension_uuid = '".implode("' or e_accountcode.extension_uuid = '", $extension_uuids)."')) \n";
 		}
 		else {
 			$sql .= "and false \n";
@@ -424,7 +425,7 @@
 	}
 
 	if (!empty($extension_uuid) && is_uuid($extension_uuid)) {
-		$sql .= "and e.extension_uuid = :extension_uuid \n";
+		$sql .= "and (c.extension_uuid = :extension_uuid or e_accountcode.extension_uuid = :extension_uuid) \n";
 		$parameters['extension_uuid'] = $extension_uuid;
 	}
 	if (!empty($caller_destination)) {
