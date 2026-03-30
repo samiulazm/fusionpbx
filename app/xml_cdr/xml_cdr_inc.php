@@ -17,7 +17,7 @@
 
 	The Initial Developer of the Original Code is
 	Mark J Crane <markjcrane@fusionpbx.com>
-	Portions created by the Initial Developer are Copyright (C) 2008-2025
+	Portions created by the Initial Developer are Copyright (C) 2008-2026
 	the Initial Developer. All Rights Reserved.
 
 	Contributor(s):
@@ -65,6 +65,7 @@
 	$permission['xml_cdr_search_tta'] = permission_exists('xml_cdr_search_tta');
 	$permission['xml_cdr_search_hangup_cause'] = permission_exists('xml_cdr_search_hangup_cause');
 	$permission['xml_cdr_search_recording'] = permission_exists('xml_cdr_search_recording');
+	$permission['xml_cdr_search_cdr_uuid'] = permission_exists('xml_cdr_search_cdr_uuid');
 	$permission['xml_cdr_search_order'] = permission_exists('xml_cdr_search_order');
 	$permission['xml_cdr_extension'] = permission_exists('xml_cdr_extension');
 	$permission['xml_cdr_caller_id_name'] = permission_exists('xml_cdr_caller_id_name');
@@ -108,7 +109,7 @@
 		$caller_id_name = $_REQUEST["caller_id_name"] ?? '';
 		$caller_id_number = $_REQUEST["caller_id_number"] ?? '';
 		$caller_destination = $_REQUEST["caller_destination"] ?? '';
-		$extension_uuid = $_REQUEST["extension_uuid"] ?? '';
+		$extension_uuids = array_filter($_REQUEST["extension_uuids"] ?? []);
 		$destination_number = $_REQUEST["destination_number"] ?? '';
 		$context = $_REQUEST["context"] ?? '';
 		$start_stamp_begin = $_REQUEST["start_stamp_begin"] ?? '';
@@ -197,7 +198,7 @@
 	if (!$permission['xml_cdr_domain'] && isset($_SESSION['user']['extension']) && is_array($_SESSION['user']['extension'])) {
 		foreach ($_SESSION['user']['extension'] as $row) {
 			if (is_uuid($row['extension_uuid'])) {
-				$extension_uuids[] = $row['extension_uuid'];
+				$assigned_extension_uuids[] = $row['extension_uuid'];
 			}
 		}
 	}
@@ -209,7 +210,11 @@
 	$param .= "&caller_id_name=".urlencode($caller_id_name ?? '');
 	$param .= "&caller_id_number=".urlencode($caller_id_number ?? '');
 	$param .= "&caller_destination=".urlencode($caller_destination ?? '');
-	$param .= "&extension_uuid=".urlencode($extension_uuid ?? '');
+	foreach ($extension_uuids as $key => $value) {
+		if (is_uuid($value)) {
+			$param .= "&extension_uuids[]=".urlencode($value);
+		}
+	}
 	$param .= "&destination_number=".urlencode($destination_number ?? '');
 	$param .= "&context=".urlencode($context ?? '');
 	$param .= "&start_stamp_begin=".urlencode($start_stamp_begin ?? '');
