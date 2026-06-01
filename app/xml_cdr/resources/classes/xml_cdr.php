@@ -34,6 +34,7 @@ class xml_cdr {
 	 */
 	const app_name = 'xml_cdr';
 	const app_uuid = '4a085c51-7635-ff03-f67b-86e834422848';
+	const app_category = 'switch';
 
 	/**
 	 * Domain UUID set in the constructor. This can be passed in through the $settings_array associative array or set
@@ -152,6 +153,15 @@ class xml_cdr {
 		$this->list_page = 'xml_cdr.php';
 		$this->table = 'xml_cdr';
 		$this->uuid_prefix = 'xml_cdr_';
+	}
+
+	/**
+	 * Get the category of this class.
+	 *
+	 * @return string The constant category value.
+	 */
+	public static function get_category(): string {
+		return self::app_category;
 	}
 
 	/**
@@ -275,7 +285,8 @@ class xml_cdr {
 
 		if (!empty($this->settings->get('cdr', 'field'))) {
 			foreach ($this->settings->get('cdr', 'field') as $field) {
-				$field_name     = end(explode(',', $field));
+				$fields = explode(',', $field);
+				$field_name = end($fields);
 				$this->fields[] = $field_name;
 			}
 		}
@@ -2444,21 +2455,21 @@ class xml_cdr {
 			$xml_cdr_retention_days = $domain_settings->get('cdr', 'database_retention_days', '');
 
 			//get the retention days for xml cdr flow table
-			if ($database->table_exists('xml_cdr_flow')) {
+			if ($database->table_exists(database::TABLE_PREFIX . 'xml_cdr_flow')) {
 				$xml_cdr_flow_retention_days = $domain_settings->get('cdr', 'flow_database_retention_days', $xml_cdr_retention_days);
 			} else {
 				$xml_cdr_flow_retention_days = null;
 			}
 
 			//get the retention days for xml cdr json table
-			if ($database->table_exists('xml_cdr_json')) {
+			if ($database->table_exists(database::TABLE_PREFIX . 'xml_cdr_json')) {
 				$xml_cdr_json_retention_days = $domain_settings->get('cdr', 'json_database_retention_days', $xml_cdr_retention_days);
 			} else {
 				$xml_cdr_json_retention_days = null;
 			}
 
 			//get the retention days for xml cdr logs table
-			if ($database->table_exists('xml_cdr_logs')) {
+			if ($database->table_exists(database::TABLE_PREFIX . 'xml_cdr_logs')) {
 				$xml_cdr_logs_retention_days = $domain_settings->get('cdr', 'logs_database_retention_days', $xml_cdr_retention_days);
 			} else {
 				$xml_cdr_logs_retention_days = null;
@@ -2483,7 +2494,7 @@ class xml_cdr {
 				//clear out old xml_cdr_flow records
 				if (!empty($xml_cdr_flow_retention_days)) {
 					$sql = "delete from v_xml_cdr_flow WHERE insert_date < NOW() - INTERVAL '{$xml_cdr_flow_retention_days} days'"
-						. " and domain_uuid = '{$domain_uuid}";
+						. " and domain_uuid = '{$domain_uuid}'";
 					$database->execute($sql);
 					$code = $database->message['code'] ?? 0;
 					//record result
@@ -2498,7 +2509,7 @@ class xml_cdr {
 				//clear out old xml_cdr_json records
 				if (!empty($xml_cdr_json_retention_days)) {
 					$sql = "DELETE FROM v_xml_cdr_json WHERE insert_date < NOW() - INTERVAL '{$xml_cdr_json_retention_days} days'"
-						. " and domain_uuid = '{$domain_uuid}";
+						. " and domain_uuid = '{$domain_uuid}'";
 					$database->execute($sql);
 					$code = $database->message['code'] ?? 0;
 					//record result

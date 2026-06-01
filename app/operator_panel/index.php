@@ -35,6 +35,9 @@
 		exit;
 	}
 
+// Globals from require.php
+	global $config, $database, $settings;
+
 // Multi-lingual support
 	$language = new text;
 	$text = $language->get();
@@ -43,14 +46,25 @@
 	$token = (new token())->create($_SERVER['PHP_SELF']);
 	subscriber::save_token($token, ['active.operator.panel']);
 
+// Get the status for the current user
+	$sql = 'select user_status from v_users where user_uuid = :user_uuid';
+	$parameters = ['user_uuid' => $_SESSION['user_uuid'] ?? ''];
+	$user_status = $database->select($sql, $parameters, 'column') ?? '';
+
 // Gather user permissions for the JS side
 	$perm = [
 		'operator_panel_view'        => permission_exists('operator_panel_view'),
 		'operator_panel_manage'      => permission_exists('operator_panel_manage'),
 		'operator_panel_hangup'      => permission_exists('operator_panel_hangup'),
 		'operator_panel_eavesdrop'   => permission_exists('operator_panel_eavesdrop'),
+		'active_call_whisper'        => permission_exists('active_call_whisper'),
+		'active_call_barge'          => permission_exists('active_call_barge'),
 		'operator_panel_record'      => permission_exists('operator_panel_record'),
 		'operator_panel_originate'   => permission_exists('operator_panel_originate'),
+		'operator_panel_coach'       => permission_exists('operator_panel_coach'),
+		'operator_panel_call_details' => permission_exists('operator_panel_call_details'),
+		'operator_panel_on_demand'   => permission_exists('operator_panel_on_demand'),
+		'operator_panel_transfer_attended' => permission_exists('operator_panel_transfer_attended'),
 		'operator_panel_extensions'  => permission_exists('operator_panel_extensions'),
 		'operator_panel_calls'       => permission_exists('operator_panel_calls'),
 		'operator_panel_conferences' => permission_exists('operator_panel_conferences'),
@@ -105,8 +119,18 @@
 		$card_label_position = 'left';
 	}
 
+// Show/hide the "My Extensions" filter button.
+// Default is hidden when unset so the user's own extensions remain shown.
+	$my_extensions_button_visible = $settings->get('operator_panel', 'my_extensions_button_visible', 'false') === 'true';
+
 // Optional polling reconciliation of registration state (can be disabled).
 	$registrations_reconcile_enabled = $settings->get('operator_panel', 'registrations_reconcile_enabled', 'false') === 'true';
+
+// Default auto-park destination for drag/drop parking.
+	$park_destination = (string)$settings->get('operator_panel', 'park_destination', '*5900');
+	if (!preg_match('/^[0-9*#+]+$/', $park_destination)) {
+		$park_destination = '*5900';
+	}
 
 // Get the logged-in user's own extension numbers (shown at top of Extensions panel)
 // and primary eavesdrop destination extension
@@ -129,6 +153,13 @@
 // Cache-busting hashes for JS assets
 	$ws_client_hash = md5_file(__DIR__ . '/resources/javascript/websocket_client.js');
 	$lop_js_hash    = md5_file(__DIR__ . '/resources/javascript/operator_panel.js');
+
+// Cache-busting hash for CSS
+	$operator_panel_css_file = $settings->get('theme', 'operator_panel_css_file', 'operator_panel.css');
+	$operator_panel_css_file = preg_replace('/[^a-z0-9_\-\.]/i', '', $operator_panel_css_file);
+	$operator_panel_css_file = realpath(__DIR__ . "/resources/css/$operator_panel_css_file");
+	$operator_panel_css_hash = md5_file($operator_panel_css_file);
+	echo "<link rel='stylesheet' href='resources/css/" . basename($operator_panel_css_file) . "?v=$operator_panel_css_hash'>\n";
 
 ?>
 
@@ -162,7 +193,7 @@
 	const user_uuid = <?= json_encode($_SESSION['user_uuid'] ?? '') ?>;
 
 	// User status options
-	const user_statuses = <?= json_encode($user_statuses) ?>;
+	const user_status = <?= json_encode($user_status) ?>;
 
 	// The logged-in user's own extension numbers — shown first / highlighted in the Extensions panel
 	const user_own_extensions = <?= json_encode($user_own_extensions, JSON_UNESCAPED_SLASHES) ?>;
@@ -173,8 +204,17 @@
 	// Group card label position (top, left, right, bottom, hidden)
 	const card_label_position = <?= json_encode($card_label_position) ?>;
 
+	// Show/hide the "My Extensions" filter button
+	const my_extensions_button_visible = <?= json_encode($my_extensions_button_visible) ?>;
+
 	// Optional registrations-state reconciliation polling
 	const registrations_reconcile_enabled = <?= json_encode($registrations_reconcile_enabled) ?>;
+
+	// Default auto-park destination for drag/drop parking
+	const park_destination = <?= json_encode($park_destination) ?>;
+
+	// Session ID used in contact photo URLs for cache control
+	const contact_image_sid = <?= json_encode(session_id()) ?>;
 
 </script>
 
@@ -239,371 +279,6 @@
 
 ?>
 
-<style>
-/* Active Operator Panel — extension blocks */
-.op-ext-grid {
-	display: flex;
-	flex-wrap: wrap;
-	gap: 0;
-	padding: 4px 0 12px;
-}
-/* Status buttons */
-.op-status-btn {
-	border: 2px solid transparent;
-	border-radius: 4px;
-	padding: 3px 10px;
-	font-size: 11px;
-	font-weight: 700;
-	color: #fff;
-	cursor: pointer;
-	text-transform: uppercase;
-	letter-spacing: .5px;
-	line-height: 1.4;
-	transition: opacity .15s, border-color .15s;
-	opacity: 0.55;
-}
-.op-status-btn:hover { opacity: 0.8; }
-.op-status-btn.active { opacity: 1; border-color: rgba(0,0,0,.35); }
-/* Filter bar */
-.op-filter-bar {
-	display: flex;
-	align-items: center;
-	gap: 10px;
-	padding: 6px 0 10px;
-	flex-wrap: wrap;
-}
-.op-group-filters {
-	display: inline-flex;
-	gap: 4px;
-	flex-wrap: wrap;
-}
-.op-group-filter-btn {
-	border: none;
-	border-radius: 4px;
-	padding: 3px 10px;
-	font-size: 11px;
-	font-weight: 700;
-	color: #fff;
-	cursor: pointer;
-	text-transform: uppercase;
-	letter-spacing: .3px;
-	line-height: 1.4;
-	background-color: #4a8cdb;
-	transition: opacity .15s;
-	opacity: 0.55;
-}
-.op-group-filter-btn:hover { opacity: 0.8; }
-.op-group-filter-btn.active { opacity: 1; background-color: #2a7fff; }
-.op-text-filter {
-	border: 1px solid #ccc;
-	border-radius: 4px;
-	padding: 3px 8px;
-	font-size: 12px;
-	line-height: 1.4;
-	width: 130px;
-	outline: none;
-}
-.op-text-filter:focus { border-color: #80bdff; box-shadow: 0 0 0 2px rgba(0,123,255,.15); }
-/* Edit mode button */
-.op-edit-btn {
-	border: 1px solid #ccc;
-	border-radius: 4px;
-	background: #fff;
-	padding: 3px 8px;
-	font-size: 14px;
-	cursor: pointer;
-	color: #6c757d;
-	line-height: 1;
-	transition: background .15s, color .15s;
-}
-.op-edit-btn:hover { background: #e9ecef; }
-.op-edit-btn.active { background: #0d6efd; color: #fff; border-color: #0d6efd; }
-.op-ext-block {
-	display: flex;
-	width: 235px;
-	margin: 0 8px 8px 0;
-	border-style: solid;
-	border-width: 1px 3px;
-	border-radius: 5px;
-	border-color: #b9c5d8;
-	background-color: #e5eaf5;
-	box-shadow: 0 0 3px #c8cdd9;
-	position: relative;
-	overflow: hidden;
-	user-select: none;
-	cursor: default;
-}
-.op-ext-icon {
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	min-width: 47px;
-	width: 47px;
-	background-color: #e5eaf5;
-	border-radius: 4px 0 0 4px;
-	color: #7a8499;
-	font-size: 26px;
-	padding: 4px 0;
-}
-.op-ext-status-icon {
-	font-size: 28px;
-	line-height: 1;
-	color: inherit;
-}
-.op-ext-info {
-	flex: 1;
-	padding: 5px 8px 5px 8px;
-	background: #fff;
-	border-radius: 0 3px 3px 0;
-	font-family: arial, sans-serif;
-	font-size: 10px;
-	min-width: 0;
-	position: relative;
-	min-height: 50px;
-}
-.op-ext-number     { font-size: 12px; font-weight: bold; color: #3164AD; line-height: 1.4; }
-.op-ext-name       { font-size: 10px; color: #444; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.op-ext-state-info { font-size: 10px; color: #555; margin-top: 3px; }
-.op-ext-info.op-has-live-call { padding-right: 78px; padding-bottom: 15px; box-sizing: border-box; }
-.op-ext-info.op-has-live-call .op-ext-state-info { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.op-ext-mine-label { position: absolute; top: 2px; right: 4px; font-size: 9px; color: #0d6efd; font-weight: 600; }
-.op-ext-dial-wrap  { position: absolute; top: 22px; right: 3px; }
-.op-ext-dial-toggle {
-	border: none;
-	background: transparent;
-	padding: 0;
-	margin: 0;
-	line-height: 0;
-	cursor: pointer;
-}
-.op-ext-dial-toggle img { display: block; }
-.op-ext-dial-input {
-	position: absolute;
-	top: -1px;
-	right: 18px;
-	width: 100px;
-	min-width: 100px;
-	max-width: 100px;
-	height: 20px;
-	padding: 1px 6px;
-	font-size: 12px;
-	border: 1px solid #b9c5d8;
-	border-radius: 2px;
-	background-color: #fff;
-	text-align: center;
-}
-.op-ext-call-meta {
-	position: absolute;
-	top: 2px;
-	right: 20px;
-	display: flex;
-	align-items: center;
-	gap: 6px;
-}
-.op-ext-call-direction {
-	width: 12px;
-	height: 12px;
-	border: none;
-}
-.op-ext-call-duration {
-	font-size: 12px;
-	color: #4a4a4a;
-	line-height: 1;
-}
-.op-ext-call-actions {
-	position: absolute;
-	bottom: 2px;
-	right: 18px;
-	display: flex;
-	align-items: center;
-	gap: 5px;
-}
-.op-ext-action-icon {
-	width: 12px;
-	height: 12px;
-	border: none;
-	cursor: pointer;
-}
-body.op-dragging, body.op-dragging * {
-	cursor: none !important;
-}
-/* user status: available — green */
-.op-ext-available               { border-color: #28a745; background-color: #d4edda; }
-.op-ext-available .op-ext-icon  { background-color: #c3e6cb; }
-.op-ext-available .op-ext-icon .op-ext-status-icon  { color: #1e7e34; }
-.op-ext-available .op-ext-info  { background-color: #eaf6ec; }
-/* user status: on break — gold */
-.op-ext-on-break               { border-color: #b8860b; background-color: #fdf3d7; }
-.op-ext-on-break .op-ext-icon  { background-color: #f5e6b8; }
-.op-ext-on-break .op-ext-icon .op-ext-status-icon  { color: #8a6508; }
-.op-ext-on-break .op-ext-info  { background-color: #fef9eb; }
-/* user status: do not disturb — red */
-.op-ext-dnd               { border-color: #dc3545; background-color: #f8d7da; }
-.op-ext-dnd .op-ext-icon  { background-color: #f1b0b7; }
-.op-ext-dnd .op-ext-icon .op-ext-status-icon  { color: #a71d2a; }
-.op-ext-dnd .op-ext-info  { background-color: #fce4e7; }
-/* registered (no explicit status / no user attached) — blue */
-.op-ext-registered               { border-color: #4a8cdb; background-color: #d6e9f8; }
-.op-ext-registered .op-ext-icon  { background-color: #c3ddf2; }
-.op-ext-registered .op-ext-icon .op-ext-status-icon  { color: #2b6cb0; }
-.op-ext-registered .op-ext-info  { background-color: #eaf3fc; }
-/* user status: logged out — grey */
-.op-ext-logged-out               { border-color: #9da5ae; background-color: #e2e3e5; }
-.op-ext-logged-out .op-ext-icon  { background-color: #d6d8db; }
-.op-ext-logged-out .op-ext-icon .op-ext-status-icon  { color: #1e7e34; }
-.op-ext-logged-out .op-ext-info  { background-color: #f0f1f2; }
-.op-ext-logged-out .op-ext-number { color: #888; }
-.op-ext-logged-out .op-ext-name  { color: #999; }
-/* unregistered — grey with muted content */
-.op-ext-unregistered               { border-color: #9da5ae; background-color: #e2e3e5; cursor: not-allowed; }
-.op-ext-unregistered .op-ext-icon  { background-color: #d6d8db; }
-.op-ext-unregistered .op-ext-icon .op-ext-status-icon  { color: #6c757d; opacity: .4; filter: grayscale(100%); }
-.op-ext-unregistered .op-ext-info  { background-color: #f0f1f2; color: #999; }
-.op-ext-unregistered .op-ext-number { color: #999; }
-.op-ext-unregistered .op-ext-name  { color: #aaa; }
-/* call state: ringing — blue */
-.op-ext-ringing               { border-color: #41b9eb; background-color: #a8dbf0; }
-.op-ext-ringing .op-ext-icon  { background-color: #a8dbf0; }
-.op-ext-ringing .op-ext-icon .op-ext-status-icon  { color: #0e6882; }
-.op-ext-ringing .op-ext-info  { background-color: #d1f1ff; }
-/* call state: active (on call) — bright green */
-.op-ext-active                { border-color: #77d779; background-color: #baf4bb; }
-.op-ext-active .op-ext-icon   { background-color: #baf4bb; }
-.op-ext-active .op-ext-icon .op-ext-status-icon   { color: #2a7a2b; }
-.op-ext-active .op-ext-info   { background-color: #e1ffe2; }
-/* call state: held — teal */
-.op-ext-held                  { border-color: #5bbfd1; background-color: #b3e5ee; }
-.op-ext-held .op-ext-icon     { background-color: #b3e5ee; }
-.op-ext-held .op-ext-icon .op-ext-status-icon     { color: #1a6c7a; }
-.op-ext-held .op-ext-info     { background-color: #ddf4f8; }
-/* mine highlight */
-.op-ext-mine       { border-width: 2px 3px !important; border-color: #0d6efd !important; }
-/* drop target */
-.op-ext-drop-over  { box-shadow: 0 0 0 3px #0d6efd; }
-.op-ext-drop-over .op-ext-info { background-color: #cfe2ff !important; }
-/* section labels */
-.op-ext-section-label { font-weight: 600; font-size: .85em; color: #6c757d; margin: 8px 0 4px; width: 100%; }
-/* My Extensions container — own line above other groups */
-#my_extensions_container:not(:empty) {
-	margin-bottom: 14px;
-	padding-bottom: 10px;
-}
-/* call group cards */
-.op-group-card {
-	border: 1px solid #d0d8e5;
-	border-radius: 5px;
-	background-color: #fff;
-	box-shadow: 0 1px 3px #d0d8e5;
-	margin-bottom: 14px;
-	overflow: hidden;
-	display: inline-flex;
-	vertical-align: top;
-	margin-right: 14px;
-}
-.op-group-card.op-hidden { display: none; }
-
-/* Card frame orientation by label position */
-.op-group-card[data-position="left"]   { flex-direction: row; }
-.op-group-card[data-position="right"]  { flex-direction: row-reverse; }
-.op-group-card[data-position="top"]    { flex-direction: column; }
-.op-group-card[data-position="bottom"] { flex-direction: column-reverse; }
-.op-group-card[data-position="hidden"] { flex-direction: row; }
-/* Edit mode: cards grid container */
-#extensions_container {
-	transition: background .2s;
-}
-#extensions_container.op-edit-mode .op-group-card {
-	cursor: grab;
-	border: 2px dashed #80bdff;
-}
-#extensions_container.op-edit-mode .op-group-card.sortable-ghost {
-	opacity: .4;
-}
-/* In edit mode, force hidden headers visible so Sortable has a drag handle */
-#extensions_container.op-edit-mode .op-group-card[data-position="hidden"] .op-group-card-header {
-	display: flex;
-	min-width: 18px;
-	padding: 4px 2px;
-	cursor: grab;
-	background: #d0d8e5;
-	writing-mode: vertical-rl;
-	text-orientation: mixed;
-	transform: rotate(180deg);
-	align-items: center;
-	justify-content: center;
-	font-size: 11px;
-	color: #888;
-}
-/* Card header - default/left side orientation with vertical text */
-.op-group-card-header {
-	background-color: #e5e9f0;
-	padding: 8px 4px;
-	font-size: 12px;
-	font-weight: 600;
-	color: #444;
-	border-right: 1px solid #d0d8e5;
-	font-family: Calibri, Candara, Segoe, 'Segoe UI', Optima, Arial, sans-serif;
-	writing-mode: vertical-rl;
-	text-orientation: mixed;
-	transform: rotate(180deg);
-	letter-spacing: .6px;
-	text-transform: uppercase;
-	white-space: nowrap;
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	min-width: 34px;
-}
-
-/* Top position - horizontal text, border at bottom */
-.op-group-card[data-position="top"] .op-group-card-header {
-	writing-mode: horizontal-tb;
-	transform: none;
-	border-right: none;
-	border-bottom: 1px solid #d0d8e5;
-	min-width: auto;
-	padding: 6px 12px;
-}
-
-/* Right position - vertical text, border at left */
-.op-group-card[data-position="right"] .op-group-card-header {
-	writing-mode: vertical-rl;
-	text-orientation: mixed;
-	transform: rotate(0deg);
-	border-right: none;
-	border-left: 1px solid #d0d8e5;
-	min-width: 34px;
-}
-
-/* Bottom position - horizontal text, border at top */
-.op-group-card[data-position="bottom"] .op-group-card-header {
-	writing-mode: horizontal-tb;
-	transform: none;
-	border-right: none;
-	border-top: 1px solid #d0d8e5;
-	min-width: auto;
-	padding: 6px 12px;
-}
-
-/* Hidden position - no header visible */
-.op-group-card[data-position="hidden"] .op-group-card-header {
-	display: none;
-}
-/* Tooltip on hover - show group name in title attribute */
-.op-group-card:hover {
-	cursor: help;
-}
-/* Hide text for "My Extensions" but keep grey shading */
-.op-group-card-header.op-hidden-text {
-	color: transparent;
-	text-shadow: none;
-}
-.op-group-card-body {
-	padding: 10px 8px 4px;
-	flex: 1;
-}
-</style>
-
 <!-- Bootstrap tabs: Extensions | Calls | Conferences | Agents -->
 <ul class="nav nav-tabs" id="lop_tabs" role="tablist" style="margin-bottom:16px;">
 <?php if ($perm['operator_panel_extensions']): ?>
@@ -621,6 +296,15 @@ body.op-dragging, body.op-dragging * {
 			type="button" role="tab" aria-controls="panel-calls" aria-selected="<?= !$perm['operator_panel_extensions'] ? 'true' : 'false' ?>">
 			<?= htmlspecialchars($text['tab-calls'] ?? 'Calls') ?>
 			<span id="calls_count" class="badge ms-1" style="background:#6c757d;color:#fff;">0</span>
+		</button>
+	</li>
+<?php endif; ?>
+<?php if ($perm['operator_panel_extensions']): ?>
+	<li class="nav-item" role="presentation">
+		<button class="nav-link" id="tab-parked" data-bs-toggle="tab" data-bs-target="#panel-parked"
+			type="button" role="tab" aria-controls="panel-parked" aria-selected="false">
+			<?= htmlspecialchars($text['label-parked_calls'] ?? 'Parked') ?>
+			<span id="parked_count" class="badge ms-1" style="background:#6c757d;color:#fff;">0</span>
 		</button>
 	</li>
 <?php endif; ?>
@@ -656,8 +340,28 @@ body.op-dragging, body.op-dragging * {
 			</button>
 			<div id="group_filter_buttons" class="op-group-filters"></div>
 			<input type="text" id="extensions_text_filter" class="op-text-filter" placeholder="<?= htmlspecialchars($text['label-filter'] ?? 'Filter...') ?>" oninput="apply_extension_filters()">
+			<?php if ($perm['operator_panel_manage']): ?>
+			<!-- <div class="op-transfer-mode" id="transfer_mode_control"> -->
+				<!-- <span class="op-transfer-mode-label"><?= htmlspecialchars($text['label-transfer_mode'] ?? 'Transfer') ?>:</span> -->
+				<?php if ($perm['operator_panel_transfer_attended']): ?>
+				<!-- <button type="button" class="op-transfer-mode-btn active" id="btn_transfer_mode_toggle" onclick="toggle_transfer_mode()" -->
+					<!-- title="<?= htmlspecialchars($text['label-blind_transfer_title'] ?? 'Blind transfer: immediately connect the call to the destination') ?>"> -->
+					<!-- <?= htmlspecialchars($text['label-blind_transfer'] ?? 'Blind') ?> -->
+				<!-- </button> -->
+				<?php else: ?>
+				<!-- <span class="op-transfer-mode-btn active" style="cursor:default;" title="<?= htmlspecialchars($text['label-blind_transfer_title'] ?? 'Blind transfer: immediately connect the call to the destination') ?>"> -->
+					<!-- <?= htmlspecialchars($text['label-blind_transfer'] ?? 'Blind') ?> -->
+				<!-- </span> -->
+				<?php endif; ?>
+			<!-- </div> -->
+			<?php endif; ?>
 		</div>
-		<div id="my_extensions_container"></div>
+		<div class="op-top-row" id="extensions_top_row">
+			<div id="my_extensions_container"></div>
+			<div id="parked_side_container">
+				<p class="text-muted"><?= htmlspecialchars($text['label-connecting'] ?? 'Connecting...') ?></p>
+			</div>
+		</div>
 		<div id="extensions_container">
 			<p class="text-muted"><?= htmlspecialchars($text['label-connecting'] ?? 'Connecting...') ?></p>
 		</div>
@@ -672,6 +376,19 @@ body.op-dragging, body.op-dragging * {
 			<input type="text" id="calls_text_filter" class="op-text-filter" placeholder="<?= htmlspecialchars($text['label-filter'] ?? 'Filter...') ?>" oninput="apply_calls_filters()">
 		</div>
 		<div id="calls_container">
+			<p class="text-muted"><?= htmlspecialchars($text['label-connecting'] ?? 'Connecting...') ?></p>
+		</div>
+	</div>
+<?php endif; ?>
+
+	<!-- PARKED TAB -->
+<?php if ($perm['operator_panel_extensions']): ?>
+	<div class="tab-pane fade" id="panel-parked" role="tabpanel" aria-labelledby="tab-parked">
+		<div id="parked_filter_bar" class="op-filter-bar" style="display:none;">
+			<div id="group_filter_buttons_parked" class="op-group-filters"></div>
+			<input type="text" id="parked_text_filter" class="op-text-filter" placeholder="<?= htmlspecialchars($text['label-filter'] ?? 'Filter...') ?>" oninput="apply_parked_filters()">
+		</div>
+		<div id="parked_container">
 			<p class="text-muted"><?= htmlspecialchars($text['label-connecting'] ?? 'Connecting...') ?></p>
 		</div>
 	</div>
@@ -705,33 +422,69 @@ body.op-dragging, body.op-dragging * {
 
 </div>
 
-<!-- Transfer modal -->
-<div class="modal fade" id="transfer_modal" tabindex="-1" aria-labelledby="transfer_modal_label" aria-hidden="true">
-	<div class="modal-dialog modal-dialog-centered">
-		<div class="modal-content" style="background:var(--bs-body-bg);">
-			<div class="modal-header">
-				<h5 class="modal-title" id="transfer_modal_label"><?= htmlspecialchars($text['label-transfer'] ?? 'Transfer Call') ?></h5>
-				<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-			</div>
-			<div class="modal-body">
-				<label for="transfer_destination" class="form-label" style="font-weight:600;">
-					<?= htmlspecialchars($text['label-destination'] ?? 'Destination') ?>
-				</label>
-				<input type="text" id="transfer_destination" class="form-control" placeholder="1001"
-					autocomplete="off" autofocus>
-				<input type="hidden" id="transfer_uuid">
-			</div>
-			<div class="modal-footer">
-				<button type="button" class="btn btn-secondary" data-bs-dismiss="modal">
-					<?= htmlspecialchars($text['button-cancel'] ?? 'Cancel') ?>
-				</button>
-				<button type="button" class="btn btn-primary" onclick="confirm_transfer()">
-					<?= htmlspecialchars($text['button-transfer'] ?? 'Transfer') ?>
-				</button>
-			</div>
+<!-- Right-click context menu -->
+<div id="op_context_menu" class="op-ctx-menu" role="menu" aria-label="<?= htmlspecialchars($text['label-actions'] ?? 'Actions') ?>"></div>
+
+<!-- Attended transfer consultation bar -->
+<div id="attended_transfer_bar" class="op-att-bar" style="display:none;">
+	<i class="fa-solid fa-phone-volume op-att-icon"></i>
+	<span class="op-att-label"></span>
+	<button type="button" class="op-att-btn op-att-complete" onclick="complete_attended_transfer()">
+		<i class="fa-solid fa-check"></i> <?= htmlspecialchars($text['button-complete_transfer'] ?? 'Complete Transfer') ?>
+	</button>
+	<button type="button" class="op-att-btn op-att-cancel" onclick="cancel_attended_transfer()">
+		<i class="fa-solid fa-xmark"></i> <?= htmlspecialchars($text['button-cancel_transfer'] ?? 'Cancel') ?>
+	</button>
+</div>
+
+<!-- Transfer dialog -->
+<dialog id="transfer_dialog" class="op-dialog">
+	<div class="op-dialog-header">
+		<h5><?= htmlspecialchars($text['label-transfer'] ?? 'Transfer Call') ?></h5>
+		<button type="button" class="op-dialog-close" onclick="document.getElementById('transfer_dialog').close()" aria-label="Close">&times;</button>
+	</div>
+	<div class="op-dialog-body">
+		<label for="transfer_destination" style="font-weight:600; display:block; margin-bottom:4px;">
+			<?= htmlspecialchars($text['label-destination'] ?? 'Destination') ?>
+		</label>
+		<input type="text" id="transfer_destination" class="op-dialog-input" placeholder="1001" autocomplete="off">
+		<input type="hidden" id="transfer_uuid">
+		<input type="hidden" id="transfer_source_extension">
+	</div>
+	<div class="op-dialog-footer">
+		<button type="button" class="op-dialog-btn op-btn-secondary" onclick="document.getElementById('transfer_dialog').close()">
+			<?= htmlspecialchars($text['button-cancel'] ?? 'Cancel') ?>
+		</button>
+		<button type="button" class="op-dialog-btn op-btn-primary" onclick="confirm_transfer()">
+			<?= htmlspecialchars($text['button-transfer'] ?? 'Transfer') ?>
+		</button>
+	</div>
+</dialog>
+
+<!-- Ringing Action dialog -->
+<dialog id="ringing_action_dialog" class="op-dialog op-dialog-sm">
+	<div class="op-dialog-header">
+		<h5><?= htmlspecialchars($text['label-choose_action'] ?? 'Choose Action') ?></h5>
+		<button type="button" class="op-dialog-close" onclick="document.getElementById('ringing_action_dialog').close()" aria-label="Close">&times;</button>
+	</div>
+	<div class="op-dialog-body" style="text-align:center;">
+		<p id="ringing_action_description" style="margin-bottom:12px;"></p>
+		<div class="op-dialog-actions">
+			<button type="button" class="op-dialog-btn op-btn-success" id="ringing_action_intercept">
+				<?= htmlspecialchars($text['button-intercept'] ?? 'Intercept') ?>
+			</button>
+			<button type="button" class="op-dialog-btn op-btn-primary" id="ringing_action_call">
+				<?= htmlspecialchars($text['button-call'] ?? 'Call') ?>
+			</button>
+			<button type="button" class="op-dialog-btn op-btn-info" id="ringing_action_eavesdrop">
+				<?= htmlspecialchars($text['label-eavesdrop'] ?? 'Eavesdrop') ?>
+			</button>
+			<button type="button" class="op-dialog-btn op-btn-secondary" onclick="document.getElementById('ringing_action_dialog').close()">
+				<?= htmlspecialchars($text['button-cancel'] ?? 'Cancel') ?>
+			</button>
 		</div>
 	</div>
-</div>
+</dialog>
 
 <br><br>
 

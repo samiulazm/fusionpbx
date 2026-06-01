@@ -276,7 +276,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_super_search_url";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.yourdomain.com/app/provision/?file=super_search.xml";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/provision/?file=super_search.xml";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "URL for Yealink Super Search XML configuration file";
 		$y++;
@@ -284,7 +284,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t33g_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/320x240.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/320x240.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T33G";
 		$y++;
@@ -300,7 +300,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t34w_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/320x240.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/320x240.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T34W";
 		$y++;
@@ -316,7 +316,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t46s_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/480x272.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/480x272.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T46S";
 		$y++;
@@ -332,7 +332,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t46g_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/480x272.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/480x272.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T46G";
 		$y++;
@@ -348,7 +348,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t46u_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/480x272.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/480x272.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T46U";
 		$y++;
@@ -364,7 +364,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t48g_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/800x480.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/800x480.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T48G";
 		$y++;
@@ -380,7 +380,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t48s_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/800x480.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/800x480.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T48S";
 		$y++;
@@ -396,7 +396,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t48u_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/800x480.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/800x480.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T48U";
 		$y++;
@@ -412,7 +412,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t54w_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/480x272.png";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/480x272.png";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T54W";
 		$y++;
@@ -428,7 +428,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t57w_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/800x480.png";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/800x480.png";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T57W";
 		$y++;
@@ -444,7 +444,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t58w_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/1024x600.png";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/1024x600.png";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T58W";
 		$y++;
@@ -460,7 +460,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t73w_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/320x240.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/320x240.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T73W";
 		$y++;
@@ -476,7 +476,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t74w_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/480x272.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/480x272.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T74W";
 		$y++;
@@ -488,11 +488,27 @@
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Wallpaper to load on to T74W screen";
 		$y++;
+		$apps[$x]['default_settings'][$y]['default_setting_uuid'] = "4aedded8-7442-4594-8e23-22244bc973e0";
+		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
+		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t85w_wallpaper";
+		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/960x480.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
+		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T85W";
+		$y++;
+		$apps[$x]['default_settings'][$y]['default_setting_uuid'] = "36aa8f34-5fc2-4158-8a71-cdcd056eed88";
+		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
+		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t85w_wallpaper_filename";
+		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "960x480.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
+		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Wallpaper to load on to T85W screen";
+		$y++;
 		$apps[$x]['default_settings'][$y]['default_setting_uuid'] = "ef33de08-c6ec-4bd9-88c1-896f15886bae";
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_t87w_wallpaper";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://your.domain.com/app/yealink/resources/images/800x480.jpg";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/images/800x480.jpg";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Background Wallpaper for the T87W";
 		$y++;
@@ -508,7 +524,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_firmware_url";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.yourdomain.com/app/yealink/resources/firmware";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/firmware";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "true";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Base URL for Yealink Firmware. Download from http://support.yealink.com";
 		$y++;
@@ -807,6 +823,14 @@
 		$apps[$x]['default_settings'][$y]['default_setting_value'] = "185.87.0.15.rom";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "true";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Filename of the T74W firmware ROM";
+		$y++;
+		$apps[$x]['default_settings'][$y]['default_setting_uuid'] = "c25c8e92-bcfd-4e69-a994-c7a0e023fbb0";
+		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
+		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_firmware_t85w";
+		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "185.87.0.15.rom";
+		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "true";
+		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Filename of the T85W firmware ROM";
 		$y++;
 		$apps[$x]['default_settings'][$y]['default_setting_uuid'] = "e3fd6c65-6110-4008-b5f8-a9056057fa25";
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
@@ -1524,7 +1548,7 @@
 		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
 		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_auto_dst_url";
 		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
-		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.yourdomain.com/app/yealink/resources/auto_dst.xml";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "https://server.domain.local/app/yealink/resources/auto_dst.xml";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "URL to AutoDST.xml file. The time zone and corresponding DST pre-configurations exist in the AutoDST file. If the DST is set to Automatic, the IP phone obtains the DST configuration from the AutoDST file.";
 		$y++;
@@ -1890,5 +1914,13 @@
 		$apps[$x]['default_settings'][$y]['default_setting_value'] = "";
 		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "false";
 		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Forced ringer volume: 0 - 15, default: empty";
+		$y++;
+		$apps[$x]['default_settings'][$y]['default_setting_uuid'] = "d87d9df4-e32a-4f17-a18c-200645529bbd";
+		$apps[$x]['default_settings'][$y]['default_setting_category'] = "provision";
+		$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "yealink_video_enable";
+		$apps[$x]['default_settings'][$y]['default_setting_name'] = "text";
+		$apps[$x]['default_settings'][$y]['default_setting_value'] = "0";
+		$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "true";
+		$apps[$x]['default_settings'][$y]['default_setting_description'] = "Enable or Disable video. Options: 0: Disabled, 1: Video first, 2: Optional";
 
 ?>

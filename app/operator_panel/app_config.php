@@ -56,19 +56,52 @@
 	$apps[$x]['description']['sv-se'] = "";
 	$apps[$x]['description']['uk-ua'] = "";
 
-// Permissions are inherited from the basic_operator_panel app (uuid: dd3d173a-5d51-4231-ab22-b18c5b712bb2).
-// The following permissions are reused:
-//   operator_panel_view       - view the panel
-//   operator_panel_manage     - supervisor: transfer, agent management
-//   operator_panel_originate  - originate calls via drag-and-drop
-//   operator_panel_eavesdrop  - listen to calls
-//   operator_panel_hangup     - disconnect calls
-//   operator_panel_record     - record calls
-//   operator_panel_call_details - view caller/callee details
-//   operator_panel_on_demand  - on-demand availability status
+// Core permissions (migrated from basic_operator_panel uuid: dd3d173a-5d51-4231-ab22-b18c5b712bb2)
+	$y = 0;
+	$apps[$x]['permissions'][$y]['name'] = "operator_panel_view";
+	$apps[$x]['permissions'][$y]['groups'][] = "superadmin";
+	$apps[$x]['permissions'][$y]['groups'][] = "admin";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "operator_panel_manage";
+	$apps[$x]['permissions'][$y]['groups'][] = "superadmin";
+	$apps[$x]['permissions'][$y]['groups'][] = "admin";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "operator_panel_originate";
+	$apps[$x]['permissions'][$y]['groups'][] = "superadmin";
+	$apps[$x]['permissions'][$y]['groups'][] = "admin";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "operator_panel_hangup";
+	$apps[$x]['permissions'][$y]['groups'][] = "superadmin";
+	$apps[$x]['permissions'][$y]['groups'][] = "admin";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "operator_panel_eavesdrop";
+	$apps[$x]['permissions'][$y]['groups'][] = "superadmin";
+	$apps[$x]['permissions'][$y]['groups'][] = "admin";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "operator_panel_coach";
+	$apps[$x]['permissions'][$y]['groups'][] = "superadmin";
+	$apps[$x]['permissions'][$y]['groups'][] = "admin";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "operator_panel_record";
+	$apps[$x]['permissions'][$y]['groups'][] = "superadmin";
+	$apps[$x]['permissions'][$y]['groups'][] = "admin";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "operator_panel_call_details";
+	$apps[$x]['permissions'][$y]['groups'][] = "superadmin";
+	$apps[$x]['permissions'][$y]['groups'][] = "admin";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "operator_panel_on_demand";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "operator_panel_transfer_attended";
+	$apps[$x]['permissions'][$y]['groups'][] = "superadmin";
+	$apps[$x]['permissions'][$y]['groups'][] = "admin";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "active_call_whisper";
+	$y++;
+	$apps[$x]['permissions'][$y]['name'] = "active_call_barge";
+	$y++;
 
 // Tab visibility permissions
-	$y = 0;
 	$apps[$x]['permissions'][$y]['name'] = "operator_panel_extensions";
 	$apps[$x]['permissions'][$y]['groups'][] = "superadmin";
 	$apps[$x]['permissions'][$y]['groups'][] = "admin";
@@ -156,6 +189,14 @@
 	$apps[$x]['default_settings'][$y]['default_setting_value'] = "left";
 	$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "true";
 	$apps[$x]['default_settings'][$y]['default_setting_description'] = "Position of extension group card labels. Valid values: top, left, right, bottom, hidden.";
+	$y++;
+	$apps[$x]['default_settings'][$y]['default_setting_uuid'] = "9a25fc04-4fc8-4027-97fe-9e4723346892";
+	$apps[$x]['default_settings'][$y]['default_setting_category'] = "operator_panel";
+	$apps[$x]['default_settings'][$y]['default_setting_subcategory'] = "my_extensions_button_visible";
+	$apps[$x]['default_settings'][$y]['default_setting_name'] = "boolean";
+	$apps[$x]['default_settings'][$y]['default_setting_value'] = "false";
+	$apps[$x]['default_settings'][$y]['default_setting_enabled'] = "true";
+	$apps[$x]['default_settings'][$y]['default_setting_description'] = "Show the 'My Extensions' filter button. False hides the button and keeps the logged-in user's extensions visible in the Extensions tab.";
 	$y++;
 	$apps[$x]['default_settings'][$y]['default_setting_uuid'] = "c4a7db2a-ec69-4aef-a95b-1a8f2d7d2de1";
 	$apps[$x]['default_settings'][$y]['default_setting_category'] = "operator_panel";

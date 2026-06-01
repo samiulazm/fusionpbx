@@ -36,6 +36,7 @@ let duration_tick_timer = null;
 let extensions_reconcile_timer = null;
 let recording_state_timer = null;
 let registrations_state_timer = null;
+let parked_state_timer = null;
 
 /**
  * Live call map: uuid → call object.
@@ -43,6 +44,12 @@ let registrations_state_timer = null;
  * @type {Map<string, object>}
  */
 const calls_map = new Map();
+
+/**
+ * Parked call map: uuid -> normalized parked call object.
+ * @type {Map<string, object>}
+ */
+const parked_calls_map = new Map();
 
 /**
  * Live conference map: conference_name → conference object.
@@ -78,6 +85,19 @@ let dragged_extension = null;
 /** UUID of the call being dragged from eavesdrop icon onto an extension block. */
 let dragged_eavesdrop_uuid = null;
 
+/** UUID of the parked call being dragged onto an extension block. */
+let dragged_parked_uuid = null;
+
+/** UUIDs recently removed from parked state; suppressed from snapshots briefly. */
+const parked_suppress_map = new Map();
+
+/** Persistent store of the first valid parked_since_us seen per UUID.
+ *  Survives parked_calls_map.clear() so duration never resets on snapshot refresh. */
+const parked_since_known = new Map();
+
+/** Current user's status; this is the only status source for My Extensions cards. */
+let current_user_status = user_status.trim();
+
 /** Calls flagged as actively recording in UI state. */
 const recording_call_uuids = new Set();
 
@@ -92,6 +112,51 @@ let sortable_instance = null;
 
 /** Saved card order (array of group keys). Persisted to localStorage. */
 let saved_card_order = null;
+const calls_layout_slot_keys = ['left', 'right_top', 'right_bottom'];
+const calls_layout_view_keys = ['all', 'incoming', 'outgoing'];
+let calls_layout_order = null;
+let dragged_calls_panel_view = '';
+let _op_calls_doc_drag_handler = null;
+let _op_calls_slot_rects = [];  /* [{el, rect}] cached on dragstart */
+let _op_calls_highlighted_slot = null;
+let _op_calls_render_deferred = false;  /* true when render_calls_tab was skipped during drag */
+
+function clear_calls_panel_slot_over() {
+	document.querySelectorAll('.op-calls-slot-over').forEach(el => el.classList.remove('op-calls-slot-over'));
+	_op_calls_highlighted_slot = null;
+}
+
+/**
+ * Find which .op-calls-slot the cursor (clientX/Y) is over using cached bounding rects.
+ * This avoids all e.target / pointer-events issues.
+ */
+function _op_calls_slot_from_point(x, y) {
+	for (let i = 0; i < _op_calls_slot_rects.length; i++) {
+		const r = _op_calls_slot_rects[i].rect;
+		if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+			return _op_calls_slot_rects[i];
+		}
+	}
+	return null;
+}
+
+/**
+ * Document-level dragover handler attached only while a Calls panel header is being dragged.
+ * Uses bounding-rect hit testing to reliably find the destination slot.
+ */
+function _op_calls_panel_doc_drag(e) {
+	if (!dragged_calls_panel_view) return;
+	const hit = _op_calls_slot_from_point(e.clientX, e.clientY);
+	const slot = hit ? hit.el : null;
+	/* Allow drop when cursor is over any slot */
+	if (slot) e.preventDefault();
+	/* Update highlighted slot only when it changes */
+	if (slot !== _op_calls_highlighted_slot) {
+		if (_op_calls_highlighted_slot) _op_calls_highlighted_slot.classList.remove('op-calls-slot-over');
+		if (slot) slot.classList.add('op-calls-slot-over');
+		_op_calls_highlighted_slot = slot;
+	}
+}
 let all_group_keys_for_filters = [];
 let tabs_initialized = false;
 
@@ -138,7 +203,7 @@ function activate_tab(button) {
 			bootstrap.Tab.getOrCreateInstance(button).show();
 			return;
 		} catch (err) {
-			console.warn('[OP] Bootstrap tab show failed, using fallback:', err);
+            //console.warn('[OP] Bootstrap tab show failed, using fallback:', err);
 		}
 	}
 
@@ -182,10 +247,40 @@ function normalize_group_key(raw_group) {
 	return key || '';
 }
 
+function parse_call_group_entries(raw_groups) {
+	const entries = [];
+	const seen = new Set();
+
+	((raw_groups || '') + '').split(',').forEach(part => {
+		const raw = (part + '').trim();
+		const key = normalize_group_key(raw);
+		if (!key || seen.has(key)) return;
+		seen.add(key);
+		entries.push({ key: key, display: to_title_case(raw) });
+	});
+
+	if (entries.length === 0) {
+		entries.push({ key: '', display: '' });
+	}
+
+	return entries;
+}
+
+function get_extension_group_entries(ext_number) {
+	const ext = extensions_map.get((ext_number || '').toString());
+	if (!ext) return [{ key: '', display: '' }];
+	return parse_call_group_entries(ext.call_group || '');
+}
+
 function get_extension_group_key(ext_number) {
+	const groups = get_extension_group_entries(ext_number);
+	return groups.length ? (groups[0].key || '') : '';
+}
+
+function get_extension_display_name(ext_number) {
 	const ext = extensions_map.get((ext_number || '').toString());
 	if (!ext) return '';
-	return normalize_group_key(ext.call_group || '');
+	return ((ext.effective_caller_id_name || ext.description || '') + '').trim();
 }
 
 function get_call_group_key(call) {
@@ -246,7 +341,7 @@ function resolve_peer_number_for_leg(ch, ext_number, direction_raw) {
 }
 
 function set_filter_bar_visibility(show) {
-	['extensions_filter_bar', 'calls_filter_bar', 'conferences_filter_bar', 'agents_filter_bar'].forEach(id => {
+	['extensions_filter_bar', 'calls_filter_bar', 'parked_filter_bar', 'conferences_filter_bar', 'agents_filter_bar'].forEach(id => {
 		const bar = document.getElementById(id);
 		if (bar) bar.style.display = show ? '' : 'none';
 	});
@@ -335,6 +430,10 @@ function on_authenticated() {
 	if (recording_state_timer) clearInterval(recording_state_timer);
 	recording_state_timer = setInterval(sync_recording_state, 2000);
 
+	// Periodically refresh parked calls snapshot from FreeSWITCH valet_info.
+	if (parked_state_timer) clearInterval(parked_state_timer);
+	parked_state_timer = setInterval(load_parked_snapshot, 8000);
+
 	// Reconcile registration flags in case registration_change events are missed.
 	if (registrations_state_timer) clearInterval(registrations_state_timer);
 	if (typeof registrations_reconcile_enabled !== 'undefined' && registrations_reconcile_enabled) {
@@ -353,6 +452,7 @@ function on_authenticated() {
 	];
 	call_topics.forEach(t => ws.on_event(t, on_call_event));
 	ws.on_event('calls_active', on_calls_snapshot_event);
+	ws.on_event('parked_active', on_parked_snapshot_event);
 
 	// Conference events
 	const conf_topics = [
@@ -388,6 +488,7 @@ function on_authenticated() {
 
 	load_extensions_snapshot();
 	load_calls_snapshot();
+	load_parked_snapshot();
 	load_conferences_snapshot();
 	load_agents_snapshot();
 	sync_recording_state();
@@ -410,6 +511,7 @@ function _clear_timers() {
 	if (duration_tick_timer)    { clearInterval(duration_tick_timer);    duration_tick_timer    = null; }
 	if (extensions_reconcile_timer) { clearTimeout(extensions_reconcile_timer); extensions_reconcile_timer = null; }
 	if (recording_state_timer)  { clearInterval(recording_state_timer);  recording_state_timer  = null; }
+	if (parked_state_timer)         { clearInterval(parked_state_timer);         parked_state_timer         = null; }
 	if (registrations_state_timer) { clearInterval(registrations_state_timer); registrations_state_timer = null; }
 }
 
@@ -507,10 +609,44 @@ function get_conference_action_icon(name, fallback) {
 	return fallback;
 }
 
+/** Normalize epoch-like timestamps to Unix microseconds as a numeric string. */
+function normalize_epoch_us(raw_value) {
+	if (raw_value === null || raw_value === undefined) return '0';
+	const value = String(raw_value).trim();
+	if (!value) return '0';
+
+	// Fast path: pure integer string (seconds/ms/us/ns).
+	if (/^\d+$/.test(value)) {
+		if (value.length <= 10) return `${value}000000`; // seconds -> us
+		if (value.length <= 13) return `${value}000`; // ms -> us
+		if (value.length <= 16) return value; // already us
+		if (value.length <= 19) return String(Math.floor(Number(value) / 1000)); // ns -> us
+		return value.slice(0, 16);
+	}
+
+	// Common case from some APIs: decimal seconds (e.g. 1711864980.123456).
+	if (/^\d+\.\d+$/.test(value)) {
+		const float_val = Number(value);
+		if (Number.isFinite(float_val) && float_val > 0) {
+			return String(Math.floor(float_val * 1000000));
+		}
+	}
+
+	// Fallback: pull a 10-19 digit run from mixed strings.
+	const match = value.match(/(\d{10,19})/);
+	if (match && match[1]) {
+		return normalize_epoch_us(match[1]);
+	}
+
+	return '0';
+}
+
 /** Format a Unix microsecond timestamp as elapsed time hh:mm:ss */
 function format_elapsed(us_timestamp) {
-	if (!us_timestamp || us_timestamp === '0') return '--:--:--';
-	const start = Math.floor(Number(us_timestamp) / 1000000);
+	const normalized_us = normalize_epoch_us(us_timestamp);
+	if (!normalized_us || normalized_us === '0') return '--:--:--';
+	const start = Math.floor(Number(normalized_us) / 1000000);
+	if (!Number.isFinite(start) || start <= 0) return '--:--:--';
 	const now   = Math.floor(Date.now() / 1000);
 	let sec     = Math.max(0, now - start);
 	const h = Math.floor(sec / 3600); sec -= h * 3600;
@@ -522,7 +658,7 @@ function format_elapsed(us_timestamp) {
 function tick_durations() {
 	document.querySelectorAll('[data-created]').forEach(el => {
 		const ts = el.getAttribute('data-created');
-		if (ts && ts !== '0') {
+		if (normalize_epoch_us(ts) !== '0') {
 			el.textContent = format_elapsed(ts);
 		}
 	});
@@ -539,6 +675,198 @@ function format_time(unix_seconds) {
 function get_call_uuid(ch) {
 	if (!ch || typeof ch !== 'object') return '';
 	return ch.unique_id || ch.uuid || ch.channel_uuid || '';
+}
+
+function is_ringing_like_call(ch) {
+	if (!ch || typeof ch !== 'object') return false;
+	const channel_state = ((ch.channel_call_state || '') + '').toUpperCase();
+	const answer_state = ((ch.answer_state || '') + '').toUpperCase();
+	return channel_state.indexOf('RING') !== -1 || answer_state.indexOf('RING') !== -1 || answer_state === 'EARLY';
+}
+
+function remove_stale_linked_ringing_legs(destroyed_uuid, destroyed_event) {
+	if (!destroyed_uuid) return;
+
+	const destroyed_refs = [
+		destroyed_event && destroyed_event.other_leg_unique_id,
+		destroyed_event && destroyed_event.variable_bridge_uuid,
+		destroyed_event && destroyed_event.bridge_uuid,
+	]
+		.map(v => ((v || '') + '').trim())
+		.filter(Boolean);
+
+	for (const linked_uuid of get_linked_call_uuids(destroyed_uuid)) {
+		if (!linked_uuid || linked_uuid === destroyed_uuid) continue;
+
+		const linked_call = calls_map.get(linked_uuid);
+		if (!linked_call || !is_ringing_like_call(linked_call)) continue;
+
+		const linked_refs = [
+			linked_call.other_leg_unique_id,
+			linked_call.variable_bridge_uuid,
+			linked_call.bridge_uuid,
+		]
+			.map(v => ((v || '') + '').trim())
+			.filter(Boolean);
+
+		const directly_linked = linked_refs.includes(destroyed_uuid) || destroyed_refs.includes(linked_uuid);
+		if (directly_linked) {
+			recording_call_uuids.delete(linked_uuid);
+			calls_map.delete(linked_uuid);
+		}
+	}
+}
+
+function is_parked_call(ch) {
+	if (!ch || typeof ch !== 'object') return false;
+	const callstate = ((ch.channel_call_state || ch.answer_state || '') + '').toLowerCase();
+	const app = ((ch.application || ch.variable_current_application || '') + '').toLowerCase();
+	const event_name = ((ch.event_name || '') + '').toLowerCase();
+	const action = ((ch.action || '') + '').toLowerCase();
+	const topic = ((ch.topic || '') + '').toLowerCase();
+	return callstate === 'park'
+		|| app.indexOf('park') !== -1
+		|| event_name === 'channel_park'
+		|| action === 'hold'
+		|| (topic === 'valet_info' && !!((ch.valet_extension || '') + '').trim());
+}
+
+function get_parked_since_us(ch) {
+	const candidates = [
+		ch.parked_epoch_us,
+		ch.parked_epoch,
+		ch.variable_parked_epoch,
+		ch.variable_park_epoch,
+		ch.caller_channel_created_time,
+		ch.variable_start_uepoch,
+		ch.start_uepoch,
+		ch.variable_start_epoch,
+		ch.start_epoch,
+		ch.event_date_timestamp,
+	];
+	for (const value of candidates) {
+		const normalized = normalize_epoch_us(value);
+		if (normalized !== '0') return normalized;
+	}
+	return '0';
+}
+
+function get_parking_lot(ch) {
+	const candidates = [
+		ch.valet_extension,
+		ch.variable_valet_extension,
+		ch.variable_parking_lot,
+		ch.parking_lot,
+		ch.parked_location,
+		ch.variable_parked_location,
+		ch.variable_parking_slot,
+		ch.variable_park_slot,
+		ch.caller_destination_number,
+	];
+	for (const value of candidates) {
+		const cleaned = ((value || '') + '').trim();
+		if (cleaned) return cleaned;
+	}
+	return '';
+}
+
+function get_parked_by(ch) {
+	const candidates = [
+		ch.parked_by,
+		ch.variable_parked_by,
+		ch.variable_referred_by_user,
+		ch.variable_last_sent_callee_id_number,
+		ch.channel_presence_id ? ch.channel_presence_id.split('@')[0] : '',
+		ch.presence_id ? ch.presence_id.split('@')[0] : '',
+		ch.caller_caller_id_number,
+		ch.caller_id_number,
+	];
+	for (const value of candidates) {
+		const cleaned = ((value || '') + '').trim();
+		if (cleaned && cleaned !== '_undef_') return cleaned;
+	}
+	return '';
+}
+
+function get_original_destination(ch) {
+	const candidates = [
+		ch.original_destination_number,
+		ch.variable_last_dialed_extension,
+		ch.variable_dialed_extension,
+		ch.caller_destination_number,
+		ch.destination_number,
+	];
+	for (const value of candidates) {
+		const cleaned = ((value || '') + '').trim();
+		if (cleaned) return cleaned;
+	}
+	return '';
+}
+
+function normalize_parked_call(ch) {
+	const uuid = get_call_uuid(ch);
+	if (!uuid) return null;
+	const caller_id_name = ((ch.variable_pre_transfer_caller_id_name || ch.caller_caller_id_name || ch.caller_id_name || '') + '').trim();
+	const caller_id_number = ((ch.caller_caller_id_number || ch.caller_id_number || '') + '').trim();
+	const parking_lot = get_parking_lot(ch);
+	const parked_by = get_parked_by(ch);
+	const original_destination = get_original_destination(ch);
+	const parked_since_us = get_parked_since_us(ch);
+	const group_key = get_call_group_key(ch);
+
+	return {
+		uuid,
+		caller_id_name,
+		caller_id_number,
+		parking_lot,
+		parked_by,
+		original_destination,
+		parked_since_us,
+		group_key,
+	};
+}
+
+function update_parked_badges() {
+	const badge = document.getElementById('parked_count');
+	if (badge) badge.textContent = parked_calls_map.size;
+}
+
+function upsert_parked_call(ch) {
+	const normalized = normalize_parked_call(ch);
+	if (!normalized) return;
+	// Skip if this UUID was recently unparked (race window suppression)
+	const suppress_until = parked_suppress_map.get(normalized.uuid);
+	if (suppress_until) {
+		if (Date.now() < suppress_until) return;
+		parked_suppress_map.delete(normalized.uuid);
+	}
+	const current = parked_calls_map.get(normalized.uuid) || {};
+
+	// Keep the first valid parked_since_us we ever saw for this UUID.
+	// parked_since_known persists across parked_calls_map.clear() so snapshot
+	// refreshes and rebuild_parked_calls_map cannot wipe the live duration.
+	if (normalized.parked_since_us && normalized.parked_since_us !== '0') {
+		parked_since_known.set(normalized.uuid, normalized.parked_since_us);
+	} else if (parked_since_known.has(normalized.uuid)) {
+		normalized.parked_since_us = parked_since_known.get(normalized.uuid);
+	}
+
+	parked_calls_map.set(normalized.uuid, Object.assign(current, normalized));
+}
+
+function remove_parked_call_by_uuid(uuid) {
+	if (!uuid) return;
+	parked_calls_map.delete(uuid);
+	parked_since_known.delete(uuid);
+	// Suppress this UUID from being re-added by snapshots for a short window
+	parked_suppress_map.set(uuid, Date.now() + 6000);
+}
+
+function rebuild_parked_calls_map() {
+	parked_calls_map.clear();
+	for (const ch of calls_map.values()) {
+		if (is_parked_call(ch)) upsert_parked_call(ch);
+	}
 }
 
 /**
@@ -565,8 +893,11 @@ function apply_calls_snapshot(payload) {
 		const uuid = get_call_uuid(ch);
 		if (uuid) calls_map.set(uuid, ch);
 	});
+	rebuild_parked_calls_map();
 
 	render_calls_tab();
+	render_parked_side_card();
+	render_parked_tab();
 	// Re-render extensions so their active/idle state reflects calls snapshot.
 	schedule_extensions_render();
 }
@@ -575,6 +906,33 @@ function apply_calls_snapshot(payload) {
 function on_calls_snapshot_event(event) {
 	const payload = event.payload || event.data || event;
 	apply_calls_snapshot(payload);
+}
+
+function load_parked_snapshot() {
+	if (!ws || ws.ws.readyState !== WebSocket.OPEN) return;
+	ws.request('active.operator.panel', 'parked_active', {domain_name: domain_name})
+		.then(response => {
+			apply_parked_snapshot(response.payload || []);
+		})
+		.catch(console.error);
+}
+
+function apply_parked_snapshot(payload) {
+	const rows = Array.isArray(payload)
+		? payload
+		: ((payload && Array.isArray(payload.rows)) ? payload.rows : []);
+
+	parked_calls_map.clear();
+	rows.forEach(ch => {
+		upsert_parked_call(ch);
+	});
+	render_parked_side_card();
+	render_parked_tab();
+}
+
+function on_parked_snapshot_event(event) {
+	const payload = event.payload || event.data || event;
+	apply_parked_snapshot(payload);
 }
 
 /**
@@ -601,6 +959,7 @@ function on_call_event(event) {
 		case 'channel_destroy':
 			recording_call_uuids.delete(uuid);
 			calls_map.delete(uuid);
+			remove_stale_linked_ringing_legs(uuid, event);
 			break;
 
 		default:
@@ -608,8 +967,123 @@ function on_call_event(event) {
 			break;
 	}
 
+	if (name === 'channel_unpark' || name === 'channel_destroy') {
+		remove_parked_call_by_uuid(uuid);
+	} else if (name === 'valet_info') {
+		const action = ((event.action || '') + '').toLowerCase();
+		if (action === 'hold') {
+			const call = calls_map.get(uuid);
+			if (call) upsert_parked_call(call);
+		} else {
+			// action=bridge or other means unparked
+			remove_parked_call_by_uuid(uuid);
+		}
+	} else {
+		const call = calls_map.get(uuid);
+		if (call && (name === 'channel_park' || is_parked_call(call))) {
+			upsert_parked_call(call);
+		}
+	}
+
 	schedule_extensions_render();
 	render_calls_tab();
+	render_parked_side_card();
+	render_parked_tab();
+}
+
+function get_sorted_parked_calls() {
+	return Array.from(parked_calls_map.values()).sort((a, b) => {
+		const a_ts = Number(a.parked_since_us || 0);
+		const b_ts = Number(b.parked_since_us || 0);
+		return a_ts - b_ts;
+	});
+}
+
+function render_parked_side_card() {
+	const container = document.getElementById('parked_side_container');
+	if (!container) return;
+
+	const parked_calls = get_sorted_parked_calls();
+	const title = esc(text['label-parked_calls'] || 'Parked');
+	const no_parked = esc(text['label-no_parked_calls'] || 'No parked calls');
+
+	let html = `<div class="op-parked-card" ondragover="on_parked_dragover(event)" ondragleave="on_parked_dragleave(event)" ondrop="on_parked_drop(event)">`;
+html += `<div class="op-parked-header">${title}</div>`;
+
+	if (!parked_calls.length) {
+		html += `<div class="op-parked-empty">${no_parked}</div>`;
+		html += `</div>`;
+		container.innerHTML = html;
+		update_parked_badges();
+		return;
+	}
+
+	html += `<div class="op-parked-list">`;
+	parked_calls.forEach(p => {
+		const uuid = esc(p.uuid);
+		const caller = esc((p.caller_id_name || '').trim() || (p.caller_id_number || 'Unknown'));
+		const lot = esc(p.parking_lot || '-');
+		const dest = esc(p.original_destination || p.caller_id_number || '-');
+		const parked_by = esc(p.parked_by || '-');
+		const parked_since = esc(p.parked_since_us || '0');
+		html += `<div class="op-parked-item" draggable="true" data-uuid="${uuid}" data-group-key="${esc(p.group_key || '')}"`;
+		html += ` ondragstart="on_drag_parked('${uuid}', event)" ondragend="on_drag_end()">`;
+		html += `<span class="op-parked-duration mono" data-created="${parked_since}">${esc(format_elapsed(parked_since))}</span>`;
+		html += `<div class="op-parked-main">${lot}</div>`;
+		html += `<div class="op-parked-sub">${caller}</div>`;
+		html += `<div class="op-parked-sub">${esc(text['label-on_call'] || 'On Call')}: ${dest}</div>`;
+		html += `<div class="op-parked-sub">${esc(text['label-parked_by'] || 'Parked By')}: ${parked_by}</div>`;
+		html += `</div>`;
+	});
+	html += `</div></div>`;
+
+	container.innerHTML = html;
+	update_parked_badges();
+}
+
+function render_parked_tab() {
+	const container = document.getElementById('parked_container');
+	if (!container) return;
+
+	const parked_calls = get_sorted_parked_calls();
+	update_parked_badges();
+
+	if (!parked_calls.length) {
+		container.innerHTML = `<p class="text-muted">${esc(text['label-no_parked_calls'] || 'No parked calls')}</p>`;
+		apply_parked_filters();
+		return;
+	}
+
+	let html = "<div class='card op-parked-drop-zone' ondragover=\"on_parked_dragover(event)\" ondragleave=\"on_parked_dragleave(event)\" ondrop=\"on_parked_drop(event)\">\n";
+	html += "<table class='list'>\n";
+	html += "<tr class='list-header'>\n";
+	html += `<th>${esc(text['label-caller_id'] || 'Caller ID')}</th>\n`;
+	html += `<th>${esc(text['label-parking_lot'] || 'Parking Lot')}</th>\n`;
+	html += `<th>${esc(text['label-duration'] || 'Duration')}</th>\n`;
+	html += `<th>${esc(text['label-parked_by'] || 'Parked By')}</th>\n`;
+	html += `<th>${esc(text['label-original_destination'] || 'Original Destination')}</th>\n`;
+	html += "</tr>\n";
+
+	parked_calls.forEach(p => {
+		const uuid = esc(p.uuid);
+		const caller_name = esc(p.caller_id_name || '');
+		const caller_num = esc(p.caller_id_number || '-');
+		const lot = esc(p.parking_lot || '-');
+		const parked_by = esc(p.parked_by || '-');
+		const dest = esc(p.original_destination || '-');
+		const group_key = esc(p.group_key || '');
+		html += `<tr class="list-row" draggable="true" data-uuid="${uuid}" data-group-key="${group_key}" ondragstart="on_drag_parked('${uuid}', event)" ondragend="on_drag_end(); document.querySelectorAll('.op-ext-block').forEach(b=>b.classList.remove('op-ext-drop-over'))">\n`;
+		html += `  <td>${caller_name ? `${caller_name}<br><small>${caller_num}</small>` : caller_num}</td>\n`;
+		html += `  <td>${lot}</td>\n`;
+		html += `  <td class="mono" data-created="${esc(p.parked_since_us || '0')}">${esc(format_elapsed(p.parked_since_us || '0'))}</td>\n`;
+		html += `  <td>${parked_by}</td>\n`;
+		html += `  <td>${dest}</td>\n`;
+		html += "</tr>\n";
+	});
+
+	html += "</table>\n</div>\n";
+	container.innerHTML = html;
+	apply_parked_filters();
 }
 
 function call_is_recording(ch, uuid) {
@@ -755,10 +1229,80 @@ function get_conversation_call_uuids(uuid) {
 	return all;
 }
 
+function normalize_calls_layout_order(raw_order) {
+	const normalized = [];
+	if (Array.isArray(raw_order)) {
+		raw_order.forEach(value => {
+			const view_key = ((value || '') + '').trim().toLowerCase();
+			if (calls_layout_view_keys.includes(view_key) && !normalized.includes(view_key)) {
+				normalized.push(view_key);
+			}
+		});
+	}
+	calls_layout_view_keys.forEach(view_key => {
+		if (!normalized.includes(view_key)) normalized.push(view_key);
+	});
+	return normalized.slice(0, calls_layout_slot_keys.length);
+}
+
+function load_calls_layout_order() {
+	try {
+		const raw = localStorage.getItem('op_calls_layout_' + domain_name);
+		calls_layout_order = raw
+			? normalize_calls_layout_order(JSON.parse(raw))
+			: normalize_calls_layout_order(null);
+	} catch (err) {
+		calls_layout_order = normalize_calls_layout_order(null);
+	}
+}
+
+function save_calls_layout_order() {
+	if (!Array.isArray(calls_layout_order)) return;
+	try {
+		localStorage.setItem('op_calls_layout_' + domain_name, JSON.stringify(calls_layout_order));
+	} catch (err) {
+		// Ignore storage access errors.
+	}
+}
+
+function get_calls_layout_view_for_slot(slot_key) {
+	if (!Array.isArray(calls_layout_order)) load_calls_layout_order();
+	const slot_index = calls_layout_slot_keys.indexOf(((slot_key || '') + '').toLowerCase());
+	if (slot_index === -1) return calls_layout_view_keys[0];
+	return calls_layout_order[slot_index] || calls_layout_view_keys[slot_index] || calls_layout_view_keys[0];
+}
+
+function move_calls_panel_view_to_slot(view_key, slot_key) {
+	if (!Array.isArray(calls_layout_order)) load_calls_layout_order();
+
+	const view = ((view_key || '') + '').trim().toLowerCase();
+	const slot = ((slot_key || '') + '').trim().toLowerCase();
+	const from_index = calls_layout_order.indexOf(view);
+	const to_index = calls_layout_slot_keys.indexOf(slot);
+
+	if (!calls_layout_view_keys.includes(view) || from_index === -1 || to_index === -1 || from_index === to_index) {
+		return false;
+	}
+
+	const displaced = calls_layout_order[to_index];
+	calls_layout_order[to_index] = view;
+	calls_layout_order[from_index] = displaced;
+	save_calls_layout_order();
+	return true;
+}
+
 /**
  * Render the Calls tab from the in-memory calls_map.
  */
 function render_calls_tab() {
+	/* While a Calls panel header is being dragged, defer rendering so the DOM
+	   isn't replaced mid-drag (which would orphan cached slot elements and wipe
+	   the destination-slot highlight class). The deferred render fires in
+	   on_calls_panel_drag_end(). */
+	if (dragged_calls_panel_view) {
+		_op_calls_render_deferred = true;
+		return;
+	}
 	const container = document.getElementById('calls_container');
 	if (!container) return;
 
@@ -773,28 +1317,28 @@ function render_calls_tab() {
 		return;
 	}
 
-	let html = "<div class='card'>\n";
-	html += "<table class='list'>\n";
-	html += "<tr class='list-header'>\n";
-	html += `<th class="mono" style="width:28px"></th>\n`;
-	html += `<th>${esc(text['label-caller_id'] || 'Caller ID')}</th>\n`;
-	html += `<th>${esc(text['label-destination'] || 'Destination')}</th>\n`;
-	html += `<th>${esc(text['label-state'] || 'State')}</th>\n`;
-	html += `<th>${esc(text['label-duration'] || 'Duration')}</th>\n`;
-	html += `<th class="right">${esc(text['label-actions'] || 'Actions')}</th>\n`;
-	html += "</tr>\n";
+	const columns_html =
+		`<tr class="list-header">\n`
+		+ `<th class="mono" style="width:28px"></th>\n`
+		+ `<th>${esc(text['label-extension'] || 'Extension')}</th>\n`
+		+ `<th>${esc(text['label-name'] || 'Name')}</th>\n`
+		+ `<th>${esc(text['label-destination'] || 'Destination')}</th>\n`
+		+ `<th>${esc(text['label-state'] || 'State')}</th>\n`
+		+ `<th>${esc(text['label-duration'] || 'Duration')}</th>\n`
+		+ `<th class="right">${esc(text['label-actions'] || 'Actions')}</th>\n`
+		+ `</tr>\n`;
 
-	calls.forEach(ch => {
-		const uuid_raw      = get_call_uuid(ch);
-		if (!uuid_raw) return;
-		const uuid          = esc(uuid_raw);
-		const group_key     = esc(get_call_group_key(ch));
-		const ext_number    = ((ch.channel_presence_id || '').split('@')[0] || '').trim();
-		const raw_cid_name  = (ch.caller_caller_id_name   || ch.caller_id_name   || '').toString();
-		const raw_cid_num   = (ch.caller_caller_id_number || ch.caller_id_number || '').toString().trim();
-		const raw_dest_num  = (ch.caller_destination_number || '').toString().trim();
+	function build_call_row(ch) {
+		const uuid_raw = get_call_uuid(ch);
+		if (!uuid_raw) return null;
 
-		// Derive per-leg direction so B-leg rows do not incorrectly show outbound.
+		const uuid = esc(uuid_raw);
+		const group_key = esc(get_call_group_key(ch));
+		const ext_number = ((ch.channel_presence_id || '').split('@')[0] || '').trim();
+		const raw_cid_name = (ch.caller_caller_id_name || ch.caller_id_name || '').toString();
+		const raw_cid_num = (ch.caller_caller_id_number || ch.caller_id_number || '').toString().trim();
+		const raw_dest_num = (ch.caller_destination_number || '').toString().trim();
+
 		let direction_raw = (ch.call_direction || ch.variable_call_direction || '').toString().toLowerCase();
 		if (ext_number && raw_cid_num && raw_dest_num) {
 			if (ext_number === raw_cid_num && ext_number !== raw_dest_num) {
@@ -805,11 +1349,9 @@ function render_calls_tab() {
 			}
 		}
 
-		const peer_number   = resolve_peer_number_for_leg(ch, ext_number, direction_raw);
+		const peer_number = resolve_peer_number_for_leg(ch, ext_number, direction_raw);
 		let caller_number_raw = (ext_number || raw_cid_num || '').toString().trim();
 
-		// If this leg is ambiguous (same number on both CID and destination),
-		// show the inferred peer as the leg owner for inbound perspective.
 		if (direction_raw === 'inbound' && raw_cid_num && raw_dest_num && raw_cid_num === raw_dest_num && peer_number && raw_cid_num !== peer_number) {
 			caller_number_raw = peer_number;
 		}
@@ -818,54 +1360,136 @@ function render_calls_tab() {
 			else if (raw_cid_num && raw_cid_num !== peer_number) caller_number_raw = raw_cid_num;
 		}
 
-		const cid_name      = esc(raw_cid_name);
-		const cid_number    = esc(caller_number_raw);
-		const dest          = esc(peer_number || raw_dest_num || ext_number);
-		const state         = esc(ch.channel_call_state       || ch.answer_state    || '');
-		const direction     = esc(direction_raw);
+		const extension_number_raw = (ext_number || caller_number_raw || '').toString().trim();
+		let extension_name_raw = '';
+		if (extension_number_raw) {
+			extension_name_raw = get_extension_display_name(extension_number_raw);
+			if (!extension_name_raw && extension_number_raw === raw_cid_num) {
+				extension_name_raw = raw_cid_name;
+			}
+		}
+		if (extension_name_raw && extension_name_raw === extension_number_raw) {
+			extension_name_raw = '';
+		}
+		if (extension_name_raw) {
+			const n = extension_name_raw.toLowerCase();
+			if (n === 'outbound call' || n === 'inbound call') extension_name_raw = '';
+		}
+
+		const extension_number = esc(extension_number_raw);
+		const extension_name = esc(extension_name_raw);
+		const dest = esc(peer_number || raw_dest_num || ext_number);
+		const state = esc(ch.channel_call_state || ch.answer_state || '');
+		const direction = esc(direction_raw);
 		const direction_icon = direction_raw === 'inbound'
 			? '../operator_panel/resources/images/inbound.png'
 			: (direction_raw === 'outbound' ? '../operator_panel/resources/images/outbound.png' : '');
-		const created_ts    = ch.caller_channel_created_time  || '0';
-		const elapsed       = esc(format_elapsed(created_ts));
-		const is_recording  = call_is_recording(ch, uuid_raw);
-		const record_icon   = is_recording
+		const created_ts = ch.caller_channel_created_time || '0';
+		const elapsed = esc(format_elapsed(created_ts));
+		const is_recording = call_is_recording(ch, uuid_raw);
+		const can_monitor_this_call = can_monitor_call_with_my_extensions(uuid_raw);
+		const record_icon = is_recording
 			? '../operator_panel/resources/images/recording.png'
 			: '../operator_panel/resources/images/record.png';
 
-		html += `<tr class="list-row" id="call_row_${uuid}" draggable="true" data-uuid="${uuid}" data-group-key="${group_key}" ondragstart="on_drag_call('${uuid}', event)" ondragend="on_drag_end(); document.querySelectorAll('.op-ext-block').forEach(b=>b.classList.remove('op-ext-drop-over'))">\n`;
-		const show_cid_name = raw_cid_name && raw_cid_name.toLowerCase() !== 'outbound call' && raw_cid_name.toLowerCase() !== 'inbound call';
-		html += `  <td class="mono">${direction_icon ? `<img src="${direction_icon}" width="12" height="12" alt="${direction}" title="${direction}" style="vertical-align:middle;">` : ''}</td>\n`;
-		html += `  <td>${show_cid_name ? `${cid_name}<br><small>${cid_number}</small>` : cid_number}</td>\n`;
-		html += `  <td>${dest}</td>\n`;
-		html += `  <td>${state}</td>\n`;
-		html += `  <td class="mono" data-created="${created_ts}">${elapsed}</td>\n`;
-		html += `  <td class="right">\n`;
+		let row_html = `<tr class="list-row" draggable="true" data-uuid="${uuid}" data-group-key="${group_key}" ondragstart="on_drag_call('${uuid}', event)" ondragend="on_drag_end(); document.querySelectorAll('.op-ext-block').forEach(b=>b.classList.remove('op-ext-drop-over'))" oncontextmenu="on_call_contextmenu(event, '${uuid}')">\n`;
+		row_html += `  <td class="mono">${direction_icon ? `<img src="${direction_icon}" width="12" height="12" alt="${direction}" title="${direction}" style="vertical-align:middle;">` : ''}</td>\n`;
+		row_html += `  <td>${extension_number}</td>\n`;
+		row_html += `  <td>${extension_name}</td>\n`;
+		row_html += `  <td>${dest}</td>\n`;
+		row_html += `  <td>${state}</td>\n`;
+		row_html += `  <td class="mono" data-created="${created_ts}">${elapsed}</td>\n`;
+		row_html += `  <td class="right">\n`;
 
 		if (permissions.operator_panel_hangup) {
-			html += `    <a class="btn-action" href="javascript:void(0)" title="${esc(text['button-hangup'] || 'Hangup')}" onclick="action_hangup('${uuid}')">`
+			row_html += `    <a class="btn-action" href="javascript:void(0)" title="${esc(text['button-hangup'] || 'Hangup')}" onclick="action_hangup('${uuid}')">`
 				+ `<img class="op-ext-action-icon" src="../operator_panel/resources/images/kill.png" alt="${esc(text['button-hangup'] || 'Hangup')}"></a> `;
 		}
 		if (permissions.operator_panel_eavesdrop) {
-			html += `    <a class="btn-action" href="javascript:void(0)" title="${esc(text['button-eavesdrop'] || 'Eavesdrop')}" onclick="action_eavesdrop('${uuid}')">`
+			row_html += `    <a class="btn-action" href="javascript:void(0)" title="${esc(text['button-eavesdrop'] || 'Eavesdrop')}" onclick="action_eavesdrop('${uuid}')">`
 				+ `<img class="op-ext-action-icon" src="../operator_panel/resources/images/eavesdrop.png" alt="${esc(text['button-eavesdrop'] || 'Eavesdrop')}"></a> `;
 		}
-		if (permissions.operator_panel_coach) {
-			html += `    <a class="btn-action" href="javascript:void(0)" title="${esc(text['button-whisper'] || 'Whisper')}" onclick="action_whisper('${uuid}')">`
+		if (permissions.active_call_whisper && can_monitor_this_call) {
+			row_html += `    <a class="btn-action" href="javascript:void(0)" title="${esc(text['button-whisper'] || 'Whisper')}" onclick="action_whisper('${uuid}')">`
 				+ `<img class="op-ext-action-icon" src="../operator_panel/resources/images/whisper.svg" alt="${esc(text['button-whisper'] || 'Whisper')}"></a> `;
-			html += `    <a class="btn-action" href="javascript:void(0)" title="${esc(text['button-barge'] || 'Barge')}" onclick="action_barge('${uuid}')">`
+		}
+		if (permissions.active_call_barge && can_monitor_this_call) {
+			row_html += `    <a class="btn-action" href="javascript:void(0)" title="${esc(text['button-barge'] || 'Barge')}" onclick="action_barge('${uuid}')">`
 				+ `<img class="op-ext-action-icon" src="../operator_panel/resources/images/barge.svg" alt="${esc(text['button-barge'] || 'Barge')}"></a> `;
 		}
 		if (permissions.operator_panel_record) {
-			html += `    <a class="btn-action" href="javascript:void(0)" title="${esc(text['button-record'] || 'Record')}" onclick="action_record('${uuid}')">`
+			row_html += `    <a class="btn-action" href="javascript:void(0)" title="${esc(text['button-record'] || 'Record')}" onclick="action_record('${uuid}')">`
 				+ `<img class="op-ext-action-icon" src="${record_icon}" alt="${esc(text['button-record'] || 'Record')}"></a> `;
 		}
 
-		html += "  </td>\n";
-		html += "</tr>\n";
+		row_html += "  </td>\n";
+		row_html += "</tr>\n";
+
+		return {
+			row_html,
+			direction: direction_raw,
+		};
+	}
+
+	function render_calls_section(view_key, title, rows_html, empty_label, extra_class) {
+		return `<section class="card op-calls-card ${extra_class || ''}" data-calls-view="${esc(view_key)}">`
+			+ `<div class="op-calls-card-title" draggable="true" ondragstart="on_calls_panel_drag_start(event, '${view_key}')" ondragend="on_calls_panel_drag_end(event)" title="${esc(text['label-drag_to_rearrange'] || 'Drag to rearrange panel')}">${esc(title)}<span class="op-calls-drag-hint">DRAG</span></div>`
+			+ `<div class="op-calls-table-wrap">`
+			+ `<table class="list">`
+			+ columns_html
+			+ `<tbody>${rows_html.join('')}</tbody>`
+			+ `</table>`
+			+ `</div>`
+			+ `<p class="text-muted op-calls-empty"${rows_html.length ? ' style="display:none;"' : ''}>${esc(empty_label)}</p>`
+			+ `</section>`;
+	}
+
+	const all_rows = [];
+	const incoming_rows = [];
+	const outgoing_rows = [];
+
+	calls.forEach(ch => {
+		const rendered = build_call_row(ch);
+		if (!rendered) return;
+
+		all_rows.push(rendered.row_html);
+		if (rendered.direction === 'inbound') {
+			incoming_rows.push(rendered.row_html);
+		}
+		else if (rendered.direction === 'outbound') {
+			outgoing_rows.push(rendered.row_html);
+		}
 	});
 
-	html += "</table>\n</div>\n";
+	if (all_rows.length === 0) {
+		container.innerHTML = `<p class="text-muted">${esc(text['label-no_calls_active'] || 'No active calls.')}</p>`;
+		return;
+	}
+	if (!Array.isArray(calls_layout_order)) load_calls_layout_order();
+
+	const sections_by_view = {
+		all: render_calls_section('all', text['tab-calls'] || text['label-tab_calls'] || 'Calls', all_rows, text['label-no_calls_active'] || 'No active calls.', 'op-calls-card-all'),
+		incoming: render_calls_section('incoming', 'Incoming Calls', incoming_rows, 'No incoming calls.', 'op-calls-card-incoming'),
+		outgoing: render_calls_section('outgoing', 'Outgoing Calls', outgoing_rows, 'No outgoing calls.', 'op-calls-card-outgoing'),
+	};
+
+	const left_view = get_calls_layout_view_for_slot('left');
+	const right_top_view = get_calls_layout_view_for_slot('right_top');
+	const right_bottom_view = get_calls_layout_view_for_slot('right_bottom');
+
+	function render_calls_slot(slot_key, section_html, extra_class) {
+		const classes = `op-calls-pane op-calls-slot ${extra_class || ''}`.trim();
+		return `<div class="${classes}" data-slot-key="${esc(slot_key)}" ondrop="on_calls_panel_drop(event, '${slot_key}')">${section_html}</div>`;
+	}
+
+	let html = `<div class="op-calls-layout">`;
+	html += render_calls_slot('left', sections_by_view[left_view], 'op-calls-pane-left');
+	html += `<div class="op-calls-pane op-calls-pane-right">`;
+	html += render_calls_slot('right_top', sections_by_view[right_top_view], 'op-calls-pane-half');
+	html += render_calls_slot('right_bottom', sections_by_view[right_bottom_view], 'op-calls-pane-half');
+	html += `</div>`;
+	html += `</div>`;
+
 	container.innerHTML = html;
 	apply_calls_filters();
 }
@@ -1081,10 +1705,10 @@ function render_conferences_tab() {
 						html += `      <button type="button" class="btn btn-default btn-xs" title="${esc(deaf_label)}" onclick='action_conference_member(${jsq(deaf_action)}, ${conf_name_js}, ${member_id_js}, ${uuid_js})'><span class="${esc(get_conference_action_icon(deaf_action, deaf_action === 'deaf' ? 'fas fa-deaf' : 'fas fa-headphones'))}" aria-hidden="true"></span></button> `;
 						html += `      <button type="button" class="btn btn-default btn-xs" title="${esc(text['label-energy'] || 'Energy')}` + ` +" onclick='action_conference_member("energy", ${conf_name_js}, ${member_id_js}, ${uuid_js}, "up")'><span class="${esc(get_conference_action_icon('energy_up', 'fas fa-plus'))}" aria-hidden="true"></span></button> `;
 						html += `      <button type="button" class="btn btn-default btn-xs" title="${esc(text['label-energy'] || 'Energy')}` + ` -" onclick='action_conference_member("energy", ${conf_name_js}, ${member_id_js}, ${uuid_js}, "down")'><span class="${esc(get_conference_action_icon('energy_down', 'fas fa-minus'))}" aria-hidden="true"></span></button> `;
-						html += `      <button type="button" class="btn btn-default btn-xs" title="${esc(text['label-volume'] || 'Volume')}` + ` -" onclick='action_conference_member("volume_in", ${conf_name_js}, ${member_id_js}, ${uuid_js}, "down")'><span class="${esc(get_conference_action_icon('volume_down', 'fas fa-volume-down'))}" aria-hidden="true"></span></button> `;
 						html += `      <button type="button" class="btn btn-default btn-xs" title="${esc(text['label-volume'] || 'Volume')}` + ` +" onclick='action_conference_member("volume_in", ${conf_name_js}, ${member_id_js}, ${uuid_js}, "up")'><span class="${esc(get_conference_action_icon('volume_up', 'fas fa-volume-up'))}" aria-hidden="true"></span></button> `;
-						html += `      <button type="button" class="btn btn-default btn-xs" title="${esc(text['label-gain'] || 'Gain')}` + ` -" onclick='action_conference_member("volume_out", ${conf_name_js}, ${member_id_js}, ${uuid_js}, "down")'><span class="${esc(get_conference_action_icon('gain_down', 'fas fa-sort-amount-down'))}" aria-hidden="true"></span></button> `;
+						html += `      <button type="button" class="btn btn-default btn-xs" title="${esc(text['label-volume'] || 'Volume')}` + ` -" onclick='action_conference_member("volume_in", ${conf_name_js}, ${member_id_js}, ${uuid_js}, "down")'><span class="${esc(get_conference_action_icon('volume_down', 'fas fa-volume-down'))}" aria-hidden="true"></span></button> `;
 						html += `      <button type="button" class="btn btn-default btn-xs" title="${esc(text['label-gain'] || 'Gain')}` + ` +" onclick='action_conference_member("volume_out", ${conf_name_js}, ${member_id_js}, ${uuid_js}, "up")'><span class="${esc(get_conference_action_icon('gain_up', 'fas fa-sort-amount-up'))}" aria-hidden="true"></span></button> `;
+						html += `      <button type="button" class="btn btn-default btn-xs" title="${esc(text['label-gain'] || 'Gain')}` + ` -" onclick='action_conference_member("volume_out", ${conf_name_js}, ${member_id_js}, ${uuid_js}, "down")'><span class="${esc(get_conference_action_icon('gain_down', 'fas fa-sort-amount-down'))}" aria-hidden="true"></span></button> `;
 					}
 					html += `    </td>\n`;
 				}
@@ -1239,38 +1863,818 @@ function action_hangup(uuid) {
 	send_action('hangup', { uuid }).catch(console.error);
 }
 
-/** Open the transfer modal for the given UUID. */
-function open_transfer_modal(uuid) {
+// ─── Transfer mode ────────────────────────────────────────────────────────────
+
+/** Current transfer mode: 'blind' or 'attended'. Persisted per page session. */
+let transfer_mode = 'blind';
+
+/** Resolve transfer mode from the toggle button state. */
+function get_transfer_mode_from_button() {
+	const btn = document.getElementById('btn_transfer_mode_toggle');
+	if (!btn) return transfer_mode;
+	const mode = (btn.dataset && btn.dataset.transferMode) ? btn.dataset.transferMode : '';
+	if (mode === 'blind' || mode === 'attended') return mode;
+	return transfer_mode;
+}
+
+/** Resolve transfer action name from current transfer mode and permissions. */
+function get_transfer_action_from_button() {
+	const mode = get_transfer_mode_from_button();
+	if (mode === 'attended' && permissions.operator_panel_transfer_attended) {
+		return 'transfer_attended';
+	}
+	return 'transfer';
+}
+
+/** Toggle between blind and attended transfer modes and update the button. */
+function toggle_transfer_mode() {
+	transfer_mode = (transfer_mode === 'blind') ? 'attended' : 'blind';
+	const btn = document.getElementById('btn_transfer_mode_toggle');
+	if (!btn) return;
+	if (transfer_mode === 'attended') {
+		btn.dataset.transferMode = 'attended';
+		btn.textContent = text['label-attended_transfer'] || 'Conference';
+		btn.title       = text['label-attended_transfer_title'] || 'Attended transfer: destination is called first; connected to caller when answered';
+		btn.style.background   = '#198754';
+		btn.style.borderColor  = '#198754';
+		btn.style.color        = '#fff';
+	} else {
+		btn.dataset.transferMode = 'blind';
+		btn.textContent = text['label-blind_transfer'] || 'Blind';
+		btn.title       = text['label-blind_transfer_title'] || 'Blind transfer: immediately connect the call to the destination';
+		btn.style.background  = '';
+		btn.style.borderColor = '';
+		btn.style.color       = '';
+	}
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+	const btn = document.getElementById('btn_transfer_mode_toggle');
+	if (!btn) return;
+	if (!btn.dataset.transferMode) {
+		btn.dataset.transferMode = 'blind';
+	}
+});
+
+// ─── Context menu ─────────────────────────────────────────────────────────────
+
+/** Hide the right-click context menu. */
+function hide_context_menu() {
+	const m = document.getElementById('op_context_menu');
+	if (m) m.style.display = 'none';
+}
+
+/**
+ * Build and display a right-click context menu at the cursor.
+ * @param {MouseEvent} event
+ * @param {Array}      items  Objects: {label, icon_class, fn, danger} | {separator:true} | {header:string}
+ */
+function show_context_menu(event, items) {
+	event.preventDefault();
+	event.stopPropagation();
+
+	const menu = document.getElementById('op_context_menu');
+	if (!menu || !items.length) return;
+
+	menu.innerHTML = '';
+	items.forEach(function (item) {
+		if (item.separator) {
+			const sep = document.createElement('div');
+			sep.className = 'op-ctx-separator';
+			menu.appendChild(sep);
+			return;
+		}
+		if (item.header) {
+			const hdr = document.createElement('div');
+			hdr.className = 'op-ctx-header';
+			hdr.textContent = item.header;
+			menu.appendChild(hdr);
+			return;
+		}
+		const btn = document.createElement('button');
+		btn.type = 'button';
+		btn.className = 'op-ctx-item' + (item.danger ? ' op-ctx-danger' : '');
+		if (item.icon_class) {
+			const ico = document.createElement('i');
+			ico.className = item.icon_class + ' op-ctx-icon';
+			btn.appendChild(ico);
+		}
+		const span = document.createElement('span');
+		span.textContent = item.label;
+		btn.appendChild(span);
+		btn.addEventListener('click', function () {
+			hide_context_menu();
+			if (typeof item.fn === 'function') item.fn();
+		});
+		menu.appendChild(btn);
+	});
+
+	// Estimate height before measuring and position to avoid off-screen overflow
+	menu.style.left    = '-9999px';
+	menu.style.top     = '-9999px';
+	menu.style.display = 'block';
+	const mw = menu.offsetWidth;
+	const mh = menu.offsetHeight;
+	const px = Math.min(event.clientX + window.scrollX, window.innerWidth  + window.scrollX - mw - 4);
+	const py = Math.min(event.clientY + window.scrollY, window.innerHeight + window.scrollY - mh - 4);
+	menu.style.left = px + 'px';
+	menu.style.top  = py + 'px';
+}
+
+// Close context menu on outside click or Escape
+document.addEventListener('click', hide_context_menu, true);
+document.addEventListener('keydown', function (e) {
+	if (e.key === 'Escape') hide_context_menu();
+});
+
+/**
+ * True when the originating caller of the given call is one of the logged-in
+ * user's own extensions.  Used to suppress Intercept UI when the operator is
+ * the one placing the call (you cannot intercept your own outgoing call).
+ */
+function is_call_originated_by_me(call_info) {
+	if (!call_info || !Array.isArray(user_own_extensions) || user_own_extensions.length === 0) return false;
+	const cid = ((call_info.caller_caller_id_number || call_info.caller_id_number || '') + '').trim();
+	if (!cid) return false;
+	return user_own_extensions.includes(cid);
+}
+
+/**
+ * Right-click handler for extension blocks.
+ * @param {MouseEvent} event
+ * @param {string}     ext_num
+ */
+function on_ext_contextmenu(event, ext_num) {
+	const block = get_extension_block(ext_num, event);
+	const uuid  = block ? (block.getAttribute('data-call-uuid') || '') : '';
+	const is_mine  = !!(block && block.classList.contains('op-ext-mine'));
+	const { state, call_info } = get_extension_call_state(ext_num);
+	const has_call  = !!uuid;
+	const ext_data = extensions_map.get(ext_num) || {};
+	const is_registered = ext_data.registered === true;
+	const voicemail_enabled = (ext_data.voicemail_enabled || '') === 'true';
+
+	// Derive call direction for the ringing extension to suppress Reject on outbound calls.
+	const call_dest = ((call_info || {}).caller_destination_number || '').trim();
+	const call_cid  = ((call_info || {}).caller_caller_id_number  || '').trim();
+	let direction_raw = '';
+	if (call_dest === ext_num && call_cid !== ext_num) direction_raw = 'inbound';
+	else if (call_cid === ext_num && call_dest !== ext_num) direction_raw = 'outbound';
+	else direction_raw = (((call_info || {}).call_direction || (call_info || {}).variable_call_direction || '') + '').toLowerCase();
+	const is_outbound = direction_raw === 'outbound';
+
+	const items = [];
+	items.push({ header: ext_num });
+
+	if (!is_registered) {
+		if (permissions.operator_panel_originate) {
+			items.push({ label: text['button-call_voicemail'] || 'Call Voicemail', icon_class: 'fa-solid fa-voicemail',
+				fn: function () { action_call_voicemail(ext_num); }
+			});
+		}
+		if (items.length <= 1) return;
+		show_context_menu(event, items);
+		return;
+	}
+
+	if (!has_call) {
+		if (is_mine) {
+			// Own idle extension: open dialpad to originate from this extension
+			if (permissions.operator_panel_originate) {
+				items.push({ label: text['label-dial_number'] || 'Dial a Number', icon_class: 'fa-solid fa-phone',
+					fn: function () { toggle_ext_dialpad(ext_num, null); }
+				});
+			}
+		} else {
+			// Other idle extension: originate from one of my extensions TO this extension
+			if (permissions.operator_panel_originate) {
+				items.push({ label: text['button-call'] || 'Call', icon_class: 'fa-solid fa-phone',
+					fn: function () { action_call_extension(ext_num); }
+				});
+				if (voicemail_enabled) {
+					items.push({ label: text['button-call_voicemail'] || 'Call Voicemail', icon_class: 'fa-solid fa-voicemail',
+						fn: function () { action_call_voicemail(ext_num); }
+					});
+				}
+			}
+		}
+	} else if (state === 'ringing') {
+		if (is_mine) {
+			if (permissions.operator_panel_originate) {
+				items.push({ label: text['label-dial_number'] || 'Dial a Number', icon_class: 'fa-solid fa-phone',
+					fn: function () { toggle_ext_dialpad(ext_num, null); } });
+			}
+			if (permissions.operator_panel_hangup) {
+				if (permissions.operator_panel_originate) items.push({ separator: true });
+				if (!is_outbound) {
+					items.push({ label: text['button-reject'] || 'Reject', icon_class: 'fa-solid fa-phone-slash',
+						fn: function () { action_reject(uuid); } });
+				}
+				items.push({ label: text['button-hangup_caller'] || 'Hangup Caller', icon_class: 'fa-solid fa-xmark',
+					fn: function () { action_hangup_caller(uuid); }, danger: true });
+			}
+		} else {
+			if (permissions.operator_panel_manage && !is_call_originated_by_me(call_info)) {
+				items.push({ label: text['button-intercept'] || 'Intercept', icon_class: 'fa-solid fa-phone-volume',
+					fn: function () { action_intercept_icon(uuid, ext_num); } });
+			}
+			if (permissions.operator_panel_hangup) {
+				items.push({ label: text['button-hangup_caller'] || 'Hangup Caller', icon_class: 'fa-solid fa-xmark',
+					fn: function () { action_hangup_caller(uuid); }, danger: true });
+			}
+		}
+	} else if (has_call) {
+		// active / held
+		const can_monitor_this_call = can_monitor_call_with_my_extensions(uuid);
+		if (is_mine && permissions.operator_panel_originate) {
+			items.push({ label: text['label-dial_number'] || 'Dial a Number', icon_class: 'fa-solid fa-phone',
+				fn: function () { toggle_ext_dialpad(ext_num, null); } });
+			items.push({ separator: true });
+		}
+		if (permissions.operator_panel_manage) {
+			items.push({ label: text['label-transfer'] || 'Transfer', icon_class: 'fa-solid fa-arrow-right-from-bracket',
+				fn: function () { open_transfer_modal(uuid, ext_num); } });
+		}
+		if (permissions.operator_panel_eavesdrop) {
+			items.push({ label: text['button-eavesdrop'] || 'Eavesdrop', icon_class: 'fa-solid fa-ear-listen',
+				fn: function () { action_eavesdrop(uuid); } });
+		}
+		if (permissions.active_call_whisper && can_monitor_this_call) {
+			items.push({ label: text['button-whisper'] || 'Whisper', icon_class: 'fa-solid fa-comment-dots',
+				fn: function () { action_whisper(uuid); } });
+		}
+		if (permissions.active_call_barge && can_monitor_this_call) {
+			items.push({ label: text['button-barge'] || 'Barge', icon_class: 'fa-solid fa-volume-high',
+				fn: function () { action_barge(uuid); } });
+		}
+		if (permissions.operator_panel_record) {
+			items.push({ label: text['button-record'] || 'Record', icon_class: 'fa-solid fa-circle-dot',
+				fn: function () { action_record(uuid); } });
+		}
+		if (permissions.operator_panel_hangup) {
+			if (items.length > 1) items.push({ separator: true });
+			items.push({ label: text['label-hangup'] || 'Hangup', icon_class: 'fa-solid fa-phone-slash',
+				fn: function () { action_hangup(uuid); }, danger: true });
+		}
+	}
+
+	if (items.length <= 1) return; // nothing beyond the header
+	show_context_menu(event, items);
+}
+
+/**
+ * Infer the local extension for a call UUID (used for leg-aware actions).
+ * Prefers channel presence and then CID/destination fields when they map to known extensions.
+ * @param {string} uuid
+ * @returns {string}
+ */
+function get_call_source_extension(uuid) {
+	if (!uuid) return '';
+	const ch = calls_map.get(uuid);
+	if (!ch) return '';
+
+	const presence = (((ch.channel_presence_id || '').split('@')[0]) || '').trim();
+	if (presence && extensions_map.has(presence)) return presence;
+
+	const dest = ((ch.caller_destination_number || '') + '').trim();
+	if (dest && extensions_map.has(dest)) return dest;
+
+	const cid = ((ch.caller_caller_id_number || ch.caller_id_number || '') + '').trim();
+	if (cid && extensions_map.has(cid)) return cid;
+
+	return '';
+}
+
+/**
+ * Derive normalized panel call state for a single call row.
+ * @param {object|null} ch
+ * @returns {string}
+ */
+function get_call_row_state(ch) {
+	if (!ch) return 'unknown';
+	const cs = ((ch.channel_call_state || '') + '').toUpperCase();
+	const as = ((ch.answer_state || '') + '').toUpperCase();
+	if (cs === 'HELD' || as === 'HELD') return 'held';
+	if (cs.indexOf('RING') !== -1 || as.indexOf('RING') !== -1 || as === 'EARLY') return 'ringing';
+	return 'active';
+}
+
+/**
+ * Right-click handler for call rows in the Calls tab.
+ * @param {MouseEvent} event
+ * @param {string}     uuid
+ */
+function on_call_contextmenu(event, uuid) {
+	if (!uuid) return;
+	const items = [];
+	const can_monitor_this_call = can_monitor_call_with_my_extensions(uuid);
+	const call_info = calls_map.get(uuid) || null;
+	const source_ext = get_call_source_extension(uuid);
+	const is_mine = !!(source_ext && Array.isArray(user_own_extensions) && user_own_extensions.includes(source_ext));
+	const state = get_call_row_state(call_info);
+
+	if (state === 'ringing' && source_ext) {
+		const call_dest = ((call_info || {}).caller_destination_number || '').trim();
+		const call_cid  = ((call_info || {}).caller_caller_id_number || (call_info || {}).caller_id_number || '').trim();
+		let direction_raw = '';
+		if (call_dest === source_ext && call_cid !== source_ext) direction_raw = 'inbound';
+		else if (call_cid === source_ext && call_dest !== source_ext) direction_raw = 'outbound';
+		else direction_raw = (((call_info || {}).call_direction || (call_info || {}).variable_call_direction || '') + '').toLowerCase();
+		const is_outbound = direction_raw === 'outbound';
+
+		if (is_mine) {
+			if (permissions.operator_panel_hangup) {
+				if (!is_outbound) {
+					items.push({ label: text['button-reject'] || 'Reject', icon_class: 'fa-solid fa-phone-slash',
+						fn: function () { action_reject(uuid); } });
+				}
+				items.push({ label: text['button-hangup_caller'] || 'Hangup Caller', icon_class: 'fa-solid fa-xmark',
+					fn: function () { action_hangup_caller(uuid); }, danger: true });
+			}
+		} else {
+			if (permissions.operator_panel_manage && !is_call_originated_by_me(call_info)) {
+				items.push({ label: text['button-intercept'] || 'Intercept', icon_class: 'fa-solid fa-phone-volume',
+					fn: function () { action_intercept_icon(uuid, source_ext); } });
+			}
+			if (permissions.operator_panel_hangup) {
+				items.push({ label: text['button-hangup_caller'] || 'Hangup Caller', icon_class: 'fa-solid fa-xmark',
+					fn: function () { action_hangup_caller(uuid); }, danger: true });
+			}
+		}
+	}
+
+	if (!items.length) {
+		if (permissions.operator_panel_manage) {
+			items.push({ label: text['label-transfer'] || 'Transfer', icon_class: 'fa-solid fa-arrow-right-from-bracket',
+				fn: function () { open_transfer_modal(uuid, source_ext); } });
+		}
+		if (permissions.operator_panel_eavesdrop) {
+			items.push({ label: text['button-eavesdrop'] || 'Eavesdrop', icon_class: 'fa-solid fa-ear-listen',
+				fn: function () { action_eavesdrop(uuid); } });
+		}
+		if (permissions.active_call_whisper && can_monitor_this_call) {
+			items.push({ label: text['button-whisper'] || 'Whisper', icon_class: 'fa-solid fa-comment-dots',
+				fn: function () { action_whisper(uuid); } });
+		}
+		if (permissions.active_call_barge && can_monitor_this_call) {
+			items.push({ label: text['button-barge'] || 'Barge', icon_class: 'fa-solid fa-volume-high',
+				fn: function () { action_barge(uuid); } });
+		}
+		if (permissions.operator_panel_record) {
+			items.push({ label: text['button-record'] || 'Record', icon_class: 'fa-solid fa-circle-dot',
+				fn: function () { action_record(uuid); } });
+		}
+		if (permissions.operator_panel_hangup) {
+			if (items.length) items.push({ separator: true });
+			items.push({ label: text['label-hangup'] || 'Hangup', icon_class: 'fa-solid fa-phone-slash',
+				fn: function () { action_hangup(uuid); }, danger: true });
+		}
+	}
+
+	if (!items.length) return;
+	show_context_menu(event, items);
+}
+
+/** Reject a ringing call on user's own extension (kills B-leg, phone stops ringing). */
+function action_reject(uuid) {
+	if (!uuid) return;
+	send_action('hangup', { uuid }).catch(console.error);
+}
+
+/** Hangup the caller (A-leg) of a ringing call. */
+function action_hangup_caller(uuid) {
+	if (!uuid) return;
+	if (!confirm(text['label-confirm_hangup_caller'] || 'Hang up the caller?')) return;
+	send_action('hangup_caller', { uuid }).catch(console.error);
+}
+
+/** Intercept a ringing call from the icon (uses the ringing action modal). */
+/**
+ * Originate a call from one of the user's own extensions to the given extension number.
+ */
+function action_call_extension(ext_num) {
+	if (!Array.isArray(user_own_extensions) || user_own_extensions.length === 0) return;
+	const from_ext = user_own_extensions.length === 1
+		? user_own_extensions[0]
+		: prompt(text['label-your_extension'] || 'Your extension:');
+	if (!from_ext) return;
+	send_action('originate', { source: from_ext, destination: ext_num }).catch(console.error);
+}
+
+function action_call_voicemail(ext_num) {
+	if (!Array.isArray(user_own_extensions) || user_own_extensions.length === 0) return;
+	const from_ext = user_own_extensions.length === 1
+		? user_own_extensions[0]
+		: prompt(text['label-your_extension'] || 'Your extension:');
+	if (!from_ext) return;
+	send_action('originate', { source: from_ext, destination: '*99' + ext_num }).catch(console.error);
+}
+
+function action_intercept_icon(uuid, target_ext) {
+	if (!uuid) return;
+	const from_ext = (Array.isArray(user_own_extensions) && user_own_extensions.length === 1)
+		? user_own_extensions[0]
+		: null;
+	if (from_ext) {
+		show_ringing_action_modal(uuid, from_ext, target_ext);
+	} else if (Array.isArray(user_own_extensions) && user_own_extensions.length > 1) {
+		const ext = prompt(text['label-your_extension'] || 'Your extension to receive the call:');
+		if (!ext) return;
+		show_ringing_action_modal(uuid, ext, target_ext);
+	}
+}
+
+/** Open the transfer dialog for the given UUID. */
+function open_transfer_modal(uuid, source_ext) {
 	const uuid_field = document.getElementById('transfer_uuid');
 	const dest_field = document.getElementById('transfer_destination');
+	const src_field  = document.getElementById('transfer_source_extension');
 	if (!uuid_field || !dest_field) return;
 
 	uuid_field.value = uuid;
 	dest_field.value = '';
+	if (src_field) src_field.value = source_ext || '';
 
-	const modal_el = document.getElementById('transfer_modal');
-	if (!modal_el) return;
+	const dlg = document.getElementById('transfer_dialog');
+	if (!dlg) return;
 
-	const modal = bootstrap.Modal.getOrCreateInstance(modal_el);
-	modal.show();
-	setTimeout(() => dest_field.focus(), 350);
+	dlg.showModal();
+	init_contact_autocomplete(dest_field);
+	setTimeout(() => dest_field.focus(), 100);
 }
 
-/** Called by the Transfer button inside the modal. */
+/**
+ * Initialize contact autocomplete for an input field.
+ * @param {HTMLInputElement} input_field The input element to attach autocomplete to
+ */
+function init_contact_autocomplete(input_field) {
+	if (!input_field) return;
+
+	// Assign a stable ID so we can scope cleanup to this specific input
+	if (!input_field.dataset.acId) input_field.dataset.acId = 'ac_' + Math.random().toString(36).slice(2);
+	const ac_id = input_field.dataset.acId;
+
+	// Remove any existing autocomplete list tied to this input
+	document.querySelectorAll('.op-autocomplete-list[data-for="' + ac_id + '"]').forEach(el => el.remove());
+
+	let autocomplete_list = null;
+	let autocomplete_items = [];
+	let selected_index = -1;
+
+	/**
+	 * Fetch contact/extension suggestions from the server.
+	 */
+	function fetch_suggestions(term) {
+		if (term.length === 0) {
+			hide_autocomplete();
+			return;
+		}
+
+		fetch('autocomplete.php?term=' + encodeURIComponent(term))
+			.then(response => response.json())
+			.then(data => {
+				autocomplete_items = data || [];
+				display_autocomplete_suggestions(autocomplete_items);
+			})
+			.catch(err => {
+				console.error('[OP] Autocomplete error:', err);
+				hide_autocomplete();
+			});
+	}
+
+	/**
+	 * Display the autocomplete dropdown with suggestions.
+	 */
+	function display_autocomplete_suggestions(items) {
+		if (!autocomplete_list) {
+			autocomplete_list = document.createElement('ul');
+			autocomplete_list.className = 'op-autocomplete-list';
+			autocomplete_list.dataset.for = ac_id;
+			document.body.appendChild(autocomplete_list);
+		}
+
+		if (items.length === 0) {
+			hide_autocomplete();
+			return;
+		}
+
+		autocomplete_list.innerHTML = '';
+		selected_index = -1;
+
+		items.forEach((item, index) => {
+			const li = document.createElement('li');
+			li.className = 'op-autocomplete-item';
+			li.innerHTML = `<div class="op-autocomplete-label">${esc(item.label)}</div>`;
+			li.dataset.value = item.value;
+			li.dataset.index = index;
+
+			li.addEventListener('click', function() {
+				select_autocomplete_item(item);
+			});
+
+			li.addEventListener('mouseenter', function() {
+				set_autocomplete_selected(index);
+			});
+
+			autocomplete_list.appendChild(li);
+		});
+
+		autocomplete_list.style.display = 'block';
+		reposition_dropdown();
+	}
+
+	/**
+	 * Position the dropdown directly below the input using fixed coordinates.
+	 */
+	function reposition_dropdown() {
+		if (!autocomplete_list) return;
+		const rect    = input_field.getBoundingClientRect();
+		const min_w   = 420;
+		const max_w   = window.innerWidth - rect.left - 8;
+		const width   = Math.min(Math.max(rect.width, min_w), max_w);
+		autocomplete_list.style.top   = (rect.bottom + 2) + 'px';
+		autocomplete_list.style.left  = rect.left + 'px';
+		autocomplete_list.style.width = width + 'px';
+	}
+
+	/**
+	 * Select an autocomplete item and fill the input field.
+	 */
+	function select_autocomplete_item(item) {
+		input_field.value = item.value;
+		hide_autocomplete();
+		// Trigger change event in case there are listeners
+		input_field.dispatchEvent(new Event('change'));
+	}
+
+	/**
+	 * Set the selected/highlighted item in the autocomplete list.
+	 */
+	function set_autocomplete_selected(index) {
+		if (!autocomplete_list) return;
+
+		const items = autocomplete_list.querySelectorAll('.op-autocomplete-item');
+		items.forEach((item, i) => {
+			item.classList.toggle('op-autocomplete-selected', i === index);
+		});
+
+		selected_index = index;
+	}
+
+	/**
+	 * Hide the autocomplete dropdown.
+	 */
+	function hide_autocomplete() {
+		if (autocomplete_list) {
+			autocomplete_list.style.display = 'none';
+		}
+	}
+
+	/**
+	 * Handle arrow keys and Enter in the input field.
+	 */
+	function handle_keyboard(event) {
+		if (!autocomplete_list || autocomplete_list.style.display === 'none') {
+			if (event.key === 'Enter') {
+				event.preventDefault();
+				return;
+			}
+			return;
+		}
+
+		const items = autocomplete_list.querySelectorAll('.op-autocomplete-item');
+
+		switch (event.key) {
+			case 'ArrowDown':
+				event.preventDefault();
+				selected_index = Math.min(selected_index + 1, items.length - 1);
+				set_autocomplete_selected(selected_index);
+				break;
+			case 'ArrowUp':
+				event.preventDefault();
+				selected_index = Math.max(selected_index - 1, -1);
+				if (selected_index >= 0) {
+					set_autocomplete_selected(selected_index);
+				} else {
+					items.forEach(item => item.classList.remove('op-autocomplete-selected'));
+				}
+				break;
+			case 'Enter':
+				event.preventDefault();
+				if (selected_index >= 0 && autocomplete_items[selected_index]) {
+					select_autocomplete_item(autocomplete_items[selected_index]);
+				}
+				break;
+			case 'Escape':
+				event.preventDefault();
+				hide_autocomplete();
+				break;
+		}
+	}
+
+	// Debounce timer for input
+	let autocomplete_timer = null;
+
+	// Input event listener with debouncing
+	input_field.addEventListener('input', function(e) {
+		if (autocomplete_timer) clearTimeout(autocomplete_timer);
+
+		const term = (e.target.value || '').trim();
+
+		if (term.length < 1) {
+			hide_autocomplete();
+		} else {
+			// Debounce the API call
+			autocomplete_timer = setTimeout(() => {
+				fetch_suggestions(term);
+			}, 300);
+		}
+	});
+
+	// Keyboard event listener
+	input_field.addEventListener('keydown', handle_keyboard);
+
+	// Hide autocomplete when input loses focus
+	input_field.addEventListener('blur', function() {
+		setTimeout(() => {
+			hide_autocomplete();
+		}, 150);
+	});
+}
+
+/** Called by the Transfer button inside the dialog. */
 function confirm_transfer() {
 	const uuid        = (document.getElementById('transfer_uuid')        || {}).value || '';
 	const destination = (document.getElementById('transfer_destination') || {}).value || '';
+	const source_ext  = (document.getElementById('transfer_source_extension') || {}).value || '';
 
 	if (!uuid || !destination) {
 		show_toast(text['label-destination_required'] || 'Please enter a destination.', 'warning');
 		return;
 	}
 
-	// Close modal
-	const modal_el = document.getElementById('transfer_modal');
-	if (modal_el) bootstrap.Modal.getInstance(modal_el)?.hide();
+	const dlg = document.getElementById('transfer_dialog');
+	if (dlg) dlg.close();
 
-	send_action('transfer', { uuid, destination, context: domain_name }).catch(console.error);
+	const selected_mode = get_transfer_mode_from_button();
+	transfer_mode = selected_mode; // keep runtime state aligned with UI state
+	const action = get_transfer_action_from_button();
+
+	const payload = {
+		uuid,
+		destination,
+		context: domain_name,
+		source_extension: source_ext,
+	};
+	if (source_ext) payload.bleg = true;
+
+	console.debug('[OP] confirm_transfer', { action, transfer_mode: selected_mode, payload });
+	send_action(action, payload).catch(console.error);
+}
+
+// ─── Attended transfer consultation bar ───────────────────────────────────────
+
+/** State for an in-progress attended transfer. */
+let attended_transfer = null; // { parked_uuid, operator_uuid, destination, source_ext }
+
+/**
+ * Show the floating attended-transfer bar so the operator can complete or cancel.
+ */
+function show_attended_transfer_bar(parked_uuid, operator_uuid, destination, source_ext) {
+	attended_transfer = { parked_uuid, operator_uuid, destination, source_ext };
+	const bar = document.getElementById('attended_transfer_bar');
+	if (!bar) return;
+	const label = bar.querySelector('.op-att-label');
+	if (label) {
+		label.textContent = (text['label-consulting_with'] || 'Consulting with {dest}...').replace('{dest}', destination);
+	}
+	bar.style.display = 'flex';
+}
+
+/** Hide the attended-transfer bar. */
+function hide_attended_transfer_bar() {
+	attended_transfer = null;
+	const bar = document.getElementById('attended_transfer_bar');
+	if (bar) bar.style.display = 'none';
+}
+
+/** Complete the attended transfer: bridge parked caller to destination. */
+function complete_attended_transfer() {
+	if (!attended_transfer) return;
+	const { parked_uuid, operator_uuid, destination, source_ext } = attended_transfer;
+	hide_attended_transfer_bar();
+	send_action('transfer_attended_complete', {
+		parked_uuid,
+		operator_uuid,
+		destination,
+		context: domain_name,
+	}).then(function() {
+		show_toast(text['message-transfer_completed'] || 'Transfer completed', 'success');
+	}).catch(console.error);
+}
+
+/** Cancel the attended transfer: hang up consultation, reconnect caller to operator. */
+function cancel_attended_transfer() {
+	if (!attended_transfer) return;
+	const { parked_uuid, operator_uuid, source_ext } = attended_transfer;
+	hide_attended_transfer_bar();
+	send_action('transfer_attended_cancel', {
+		parked_uuid,
+		operator_uuid,
+		source_extension: source_ext,
+	}).then(function() {
+		show_toast(text['message-transfer_cancelled'] || 'Transfer cancelled', 'success');
+	}).catch(console.error);
+}
+
+/**
+ * Show a modal with Intercept / Call / Eavesdrop choices when dropping
+ * an extension onto a ringing extension.
+ */
+function show_ringing_action_modal(target_uuid, from_ext, target_ext) {
+	const dlg = document.getElementById('ringing_action_dialog');
+	if (!dlg) return;
+
+	// Description text
+	const desc_el = document.getElementById('ringing_action_description');
+	if (desc_el) {
+		desc_el.textContent = (text['label-ringing_action_desc'] || 'Extension {target} is ringing. What would you like to do from {source}?')
+			.replace('{target}', target_ext)
+			.replace('{source}', from_ext);
+	}
+
+	function cleanup() {
+		dlg.close();
+		btn_intercept.removeEventListener('click', on_intercept);
+		btn_call.removeEventListener('click', on_call);
+		btn_eavesdrop.removeEventListener('click', on_eavesdrop);
+		dlg.removeEventListener('close', on_close);
+	}
+
+	const btn_intercept = document.getElementById('ringing_action_intercept');
+	const btn_call      = document.getElementById('ringing_action_call');
+	const btn_eavesdrop = document.getElementById('ringing_action_eavesdrop');
+
+	function on_intercept() {
+		cleanup();
+		const call = calls_map.get(target_uuid);
+		let a_leg = call && (call.other_leg_unique_id || call.variable_bridge_uuid || '');
+		// Reverse lookup: find the A-leg in calls_map whose other_leg points to target
+		if (!a_leg) {
+			for (const [uuid, ch] of calls_map) {
+				if (uuid !== target_uuid && (ch.other_leg_unique_id === target_uuid || ch.variable_bridge_uuid === target_uuid)) {
+					a_leg = uuid;
+					break;
+				}
+			}
+		}
+		if (a_leg) {
+			send_action('transfer', { uuid: a_leg, destination: from_ext, context: domain_name })
+				.then(() => show_toast(text['label-call_intercepted'] || 'Call intercepted', 'success'))
+				.catch((err) => {
+					console.error(err);
+					show_toast((err && err.message) || 'Intercept failed', 'danger');
+				});
+		} else {
+			// Server-side fallback: let PHP find the A-leg
+			send_action('intercept', { uuid: target_uuid, destination: from_ext, destination_extension: from_ext })
+				.then(() => show_toast(text['label-call_intercepted'] || 'Call intercepted', 'success'))
+				.catch((err) => {
+					console.error(err);
+					show_toast((err && err.message) || 'Intercept failed', 'danger');
+				});
+		}
+	}
+
+	function on_call() {
+		cleanup();
+		send_action('originate', { source: from_ext, destination: target_ext })
+			.catch(console.error);
+	}
+
+	function on_eavesdrop() {
+		cleanup();
+		send_action('eavesdrop', { uuid: target_uuid, destination: from_ext, destination_extension: from_ext })
+			.then(() => show_toast(text['button-eavesdrop'] || 'Eavesdrop started', 'success'))
+			.catch((err) => {
+				console.error(err);
+				show_toast((err && err.message) || 'Eavesdrop failed', 'danger');
+			});
+	}
+
+	function on_close() {
+		btn_intercept.removeEventListener('click', on_intercept);
+		btn_call.removeEventListener('click', on_call);
+		btn_eavesdrop.removeEventListener('click', on_eavesdrop);
+		dlg.removeEventListener('close', on_close);
+	}
+
+	btn_intercept.addEventListener('click', on_intercept);
+	btn_call.addEventListener('click', on_call);
+	btn_eavesdrop.addEventListener('click', on_eavesdrop);
+	dlg.addEventListener('close', on_close);
+
+	dlg.showModal();
 }
 
 function action_eavesdrop(uuid) {
@@ -1305,11 +2709,73 @@ function action_barge(uuid) {
 	action_monitor_mode('barge', uuid, text['button-barge'] || 'Barge started');
 }
 
+function call_leg_has_extension(ch, ext_number) {
+	if (!ch || !ext_number) return false;
+	const ext = String(ext_number).trim();
+	if (!ext) return false;
+
+	const presence = (((ch.channel_presence_id || '').split('@')[0]) || '').trim();
+	if (presence && presence === ext) return true;
+
+	const dest = ((ch.caller_destination_number || '') + '').trim();
+	if (dest && dest === ext) return true;
+
+	const cid = ((ch.caller_caller_id_number || ch.caller_id_number || '') + '').trim();
+	if (cid && cid === ext) return true;
+
+	return false;
+}
+
+function extension_is_already_on_call(uuid, ext_number) {
+	if (!uuid || !ext_number) return false;
+	const related_uuids = get_conversation_call_uuids(uuid);
+	for (const call_uuid of related_uuids) {
+		const ch = calls_map.get(call_uuid);
+		if (call_leg_has_extension(ch, ext_number)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function get_monitor_eligible_extensions(uuid) {
+	if (!uuid || !Array.isArray(user_own_extensions)) return [];
+
+	const unique = [];
+	for (const raw_ext of user_own_extensions) {
+		const ext = String(raw_ext || '').trim();
+		if (!ext || unique.includes(ext)) continue;
+		if (!extension_is_already_on_call(uuid, ext)) unique.push(ext);
+	}
+
+	return unique;
+}
+
+function can_monitor_call_with_my_extensions(uuid) {
+	return get_monitor_eligible_extensions(uuid).length > 0;
+}
+
 function action_monitor_mode(mode, uuid, success_message) {
 	if (!uuid) return;
+	const eligible_extensions = get_monitor_eligible_extensions(uuid);
+	if (!eligible_extensions.length) {
+		show_toast(text['message-monitor_extension_on_call'] || 'Cannot monitor from an extension that is already on this call.', 'warning');
+		return;
+	}
 
 	if (Array.isArray(user_own_extensions) && user_own_extensions.length === 1) {
-		const ext = user_own_extensions[0];
+		const ext = eligible_extensions[0];
+		send_action(mode, { uuid, destination: ext, destination_extension: ext })
+			.then(() => show_toast(success_message, 'success'))
+			.catch((err) => {
+				console.error(err);
+				show_toast((err && err.message) || (mode + ' failed'), 'danger');
+			});
+		return;
+	}
+
+	if (eligible_extensions.length === 1) {
+		const ext = eligible_extensions[0];
 		send_action(mode, { uuid, destination: ext, destination_extension: ext })
 			.then(() => show_toast(success_message, 'success'))
 			.catch((err) => {
@@ -1321,6 +2787,10 @@ function action_monitor_mode(mode, uuid, success_message) {
 
 	const ext = prompt(text['label-your_extension'] || 'Your extension to receive the call:');
 	if (!ext) return;
+	if (!eligible_extensions.includes(String(ext).trim())) {
+		show_toast(text['message-monitor_extension_on_call'] || 'Cannot monitor from an extension that is already on this call.', 'warning');
+		return;
+	}
 
 	send_action(mode, { uuid, destination: ext, destination_extension: ext })
 		.then(() => show_toast(success_message, 'success'))
@@ -1368,6 +2838,7 @@ function action_record(uuid) {
 function send_user_status(status) {
 	send_action('user_status', { status, user_uuid })
 		.then(() => {
+			current_user_status = (status || '').trim();
 			// Update local extensions_map so the UI reflects the new status immediately
 			if (Array.isArray(user_own_extensions)) {
 				user_own_extensions.forEach(ext_num => {
@@ -1387,20 +2858,57 @@ function action_agent_status(agent_name, status) {
 	send_action('agent_status', { agent_name, status }).catch(console.error);
 }
 
+function get_conference_action_message(action, direction, success) {
+	const dir = (direction || '').toLowerCase();
+	const energy_label = text['label-energy'] || 'Energy';
+	const volume_label = text['label-volume'] || 'Volume';
+	const gain_label = text['label-gain'] || 'Gain';
+
+	switch (action) {
+		case 'kick':
+			return success ? 'Member removed' : 'Unable to remove member';
+		case 'mute':
+			return success ? 'Member muted' : 'Unable to mute member';
+		case 'unmute':
+			return success ? 'Member unmuted' : 'Unable to unmute member';
+		case 'deaf':
+			return success ? 'Member deafened' : 'Unable to deafen member';
+		case 'undeaf':
+			return success ? 'Member undeafened' : 'Unable to undeafen member';
+		case 'energy':
+			return success
+				? `${energy_label} ${dir === 'down' ? 'decreased' : 'increased'}`
+				: `Unable to ${dir === 'down' ? 'decrease' : 'increase'} ${energy_label.toLowerCase()}`;
+		case 'volume_in':
+			return success
+				? `Input ${volume_label.toLowerCase()} ${dir === 'down' ? 'decreased' : 'increased'}`
+				: `Unable to ${dir === 'down' ? 'decrease' : 'increase'} input ${volume_label.toLowerCase()}`;
+		case 'volume_out':
+			return success
+				? `${gain_label} ${dir === 'down' ? 'decreased' : 'increased'}`
+				: `Unable to ${dir === 'down' ? 'decrease' : 'increase'} ${gain_label.toLowerCase()}`;
+		default:
+			return success ? 'Action completed' : 'Action failed';
+	}
+}
+
 function action_conference_member(action, conference_name, member_id, uuid, direction) {
 	const payload = { conference_name, member_id, uuid };
 	if (direction) {
 		payload.direction = direction;
 	}
 	send_action(action, payload)
-		.then(() => {
-			if (action === 'kick') {
-				show_toast(text['button-hangup'] || 'Member removed', 'success');
-				return;
+		.then(response => {
+			const result = (response && response.payload) ? response.payload : response;
+			if (result && result.success === false) {
+				throw new Error(result.message || get_conference_action_message(action, direction, false));
 			}
-			show_toast(text['label-actions'] || 'Action executed', 'success');
+			show_toast(get_conference_action_message(action, direction, true), 'success');
 		})
-		.catch(console.error);
+		.catch(err => {
+			show_toast((err && err.message) || get_conference_action_message(action, direction, false), 'danger');
+			console.error(err);
+		});
 }
 
 /**
@@ -1413,9 +2921,17 @@ function show_toast(message, variant) {
 	let container = document.getElementById('lop_toast_container');
 	if (!container) {
 		container = document.createElement('div');
-		container.id             = 'lop_toast_container';
-		container.className      = 'toast-container position-fixed bottom-0 end-0 p-3';
-		container.style.zIndex   = '9999';
+		container.id = 'lop_toast_container';
+		container.className = 'toast-container position-fixed p-3';
+		container.style.top = '0';
+		container.style.left = '50%';
+		container.style.right = 'auto';
+		container.style.bottom = 'auto';
+		container.style.transform = 'translateX(-50%)';
+		container.style.zIndex = '9999';
+		container.style.display = 'flex';
+		container.style.flexDirection = 'column';
+		container.style.alignItems = 'center';
 		document.body.appendChild(container);
 	}
 
@@ -1426,7 +2942,6 @@ function show_toast(message, variant) {
 	toast_el.innerHTML = `
 		<div class="d-flex">
 			<div class="toast-body">${esc(message)}</div>
-			<button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast" aria-label="Close"></button>
 		</div>`;
 
 	container.appendChild(toast_el);
@@ -1457,14 +2972,7 @@ function load_extensions_snapshot() {
  * status (read from extensions_map for the user's own extension).
  */
 function sync_status_buttons() {
-	if (!Array.isArray(user_own_extensions) || user_own_extensions.length === 0) return;
-	const ext = extensions_map.get(user_own_extensions[0]);
-	if (!ext) return;
-	let current = (ext.user_status || '').trim();
-	// If user has no explicit status but is registered, treat as Available
-	if (!current && ext.user_uuid && ext.registered === true) {
-		current = 'Available';
-	}
+	const current = current_user_status;
 	if (!current) return;
 	document.querySelectorAll('.op-status-btn').forEach(b => {
 		if (b.getAttribute('data-status') === current) {
@@ -1544,11 +3052,17 @@ function render_ext_block(ext, is_mine) {
 	const show_name = raw_name && raw_name !== num;
 	const dnd     = (ext.do_not_disturb || '') === 'true';
 	const reg     = ext.registered === true;
+	const is_own_extension = !!is_mine || (Array.isArray(user_own_extensions) && user_own_extensions.includes(num));
 	const voicemail_enabled = (ext.voicemail_enabled || '') === 'true';
 	const { state, call_uuid, call_info } = get_extension_call_state(num);
 
-	const user_status_raw = (ext.user_status || '').trim();
+	const user_status_raw = is_own_extension
+		? current_user_status
+		: (ext.user_status || '').trim();
 
+	// Unregistered extensions always render as unregistered (grey).  When they
+	// have an active call it is running on the voicemail leg; that is surfaced
+	// to the user via the state label + voicemail icon below, not a colour change.
 	let css_state;
 	if (!reg) {
 		css_state = 'op-ext-unregistered';
@@ -1566,9 +3080,6 @@ function render_ext_block(ext, is_mine) {
 		css_state = 'op-ext-available';
 	} else if (user_status_raw === 'Logged Out') {
 		css_state = 'op-ext-logged-out';
-	} else if (ext.user_uuid && user_status_raw === '') {
-		// Has a user but no explicit status set — treat as Available when registered
-		css_state = 'op-ext-available';
 	} else {
 		// Registered with no user attached or unknown status — blue
 		css_state = 'op-ext-registered';
@@ -1590,8 +3101,22 @@ function render_ext_block(ext, is_mine) {
 
 	// Only show a state label when something notable is happening
 	let state_label = '';
+	let state_label_icon = ''; // optional leading Font Awesome icon class
 	if (dnd && reg) {
 		state_label = text['label-do_not_disturb'] || 'Do Not Disturb';
+	} else if (!reg && state !== 'idle' && call_info) {
+		// Unregistered extension with a live call: the call is on the voicemail leg.
+		const call_name = ((call_info.caller_caller_id_name || call_info.caller_id_name || '') + '').trim();
+		const call_cid  = ((call_info.caller_caller_id_number || call_info.caller_id_number || '') + '').trim();
+		const from_parts = [];
+		if (call_name && call_name.toLowerCase() !== 'outbound call' && call_name.toLowerCase() !== 'inbound call' && call_name !== call_cid) {
+			from_parts.push(call_name);
+		}
+		if (call_cid) from_parts.push(call_cid);
+		const from_text = from_parts.join(' ');
+		state_label_icon = 'fa-solid fa-voicemail';
+		state_label = (text['label-voicemail'] || 'Voicemail')
+			+ (from_text ? ' \u2014 ' + (text['label-from'] || 'From') + ': ' + esc(from_text) : '');
 	} else if (reg && state !== 'idle') {
 		switch (state) {
 			case 'ringing': state_label = text['label-ringing'] || 'Ringing\u2026'; break;
@@ -1632,13 +3157,21 @@ function render_ext_block(ext, is_mine) {
 	const call_uuid_js = (call_uuid || '').replace(/'/g, "\\'");
 	const call_dest = ((call_info || {}).caller_destination_number || '').trim();
 	const call_cid  = ((call_info || {}).caller_caller_id_number || '').trim();
+	const call_presence = (((call_info || {}).channel_presence_id || '').split('@')[0] || '').trim();
+	const fs_direction = (((call_info || {}).call_direction || (call_info || {}).variable_call_direction || '') + '').toLowerCase();
 	let direction_raw = '';
-	if (call_dest === num && call_cid !== num) {
+	if (call_dest === num && call_cid !== num && call_cid) {
 		direction_raw = 'inbound';
-	} else if (call_cid === num && call_dest !== num) {
+	} else if (call_cid === num && call_dest !== num && call_dest) {
 		direction_raw = 'outbound';
+	} else if (call_presence === num && fs_direction) {
+		// FS leg that belongs to this extension. FS direction is relative to the
+		// switch, not the extension, so invert it for the panel's viewpoint:
+		//   FS outbound => switch is dialing this phone => panel inbound
+		//   FS inbound  => phone dialed the switch      => panel outbound
+		direction_raw = (fs_direction === 'outbound') ? 'inbound' : 'outbound';
 	} else {
-		direction_raw = (((call_info || {}).call_direction || (call_info || {}).variable_call_direction || '') + '').toLowerCase();
+		direction_raw = fs_direction;
 	}
 	const direction_icon = direction_raw === 'inbound'
 		? '../operator_panel/resources/images/inbound.png'
@@ -1648,7 +3181,7 @@ function render_ext_block(ext, is_mine) {
 		? '../operator_panel/resources/images/recording.png'
 		: '../operator_panel/resources/images/record.png';
 	const duration_raw = has_live_call ? format_elapsed((call_info || {}).caller_channel_created_time || '0') : '';
-	const user_status = (ext.user_status || '').trim();
+	const user_status = user_status_raw;
 	let status_icon = 'status_logged_out';
 	let status_hover = text['label-status_logged_out_or_unknown'] || text['label-status_logged_out'] || 'Logged Out';
 	switch (user_status) {
@@ -1678,7 +3211,7 @@ function render_ext_block(ext, is_mine) {
 			status_hover = text['label-status_logged_out_or_unknown'] || text['label-status_logged_out'] || 'Logged Out';
 			break;
 		default:
-			if (reg && ext.user_uuid) {
+			if (reg && (ext.user_uuid || is_own_extension)) {
 				status_icon = 'status_available';
 				status_hover = text['label-status_available'] || 'Available';
 			} else if (reg) {
@@ -1718,43 +3251,91 @@ function render_ext_block(ext, is_mine) {
 			`<span class="op-ext-call-duration" data-created="${(call_info || {}).caller_channel_created_time || '0'}">${esc(duration_raw)}</span>` +
 			`</div>`
 		: '';
-	const live_actions_html = has_live_call
-		? `<div class="op-ext-call-actions">` +
+	const is_ringing = state === 'ringing';
+	let live_actions_html = '';
+	if (has_live_call && is_ringing && is_mine) {
+		// Ringing on user's own extension: Reject (inbound only) + Hangup (A-leg)
+		const show_reject = direction_raw !== 'outbound';
+		live_actions_html = `<div class="op-ext-call-actions">` +
+			(permissions.operator_panel_hangup && show_reject
+				? `<img class="op-ext-action-icon" src="../operator_panel/resources/images/reject.svg" alt="${esc(text['button-reject'] || 'Reject')}" title="${esc(text['button-reject'] || 'Reject')}" onclick="action_reject('${call_uuid_js}')">`
+				: '') +
+			(permissions.operator_panel_hangup
+				? `<img class="op-ext-action-icon" src="../operator_panel/resources/images/kill.png" alt="${esc(text['button-hangup'] || 'Hangup')}" title="${esc(text['button-hangup_caller'] || 'Hangup Caller')}" onclick="action_hangup_caller('${call_uuid_js}')">`
+				: '') +
+			`</div>`;
+	} else if (has_live_call && is_ringing && !is_mine) {
+		// Ringing on another user's extension: Intercept icon (hidden when the
+		// operator is the one placing the call).
+		const can_intercept = !is_call_originated_by_me(call_info);
+		live_actions_html = `<div class="op-ext-call-actions">` +
+			(permissions.operator_panel_manage && can_intercept
+				? `<img class="op-ext-action-icon" src="../operator_panel/resources/images/intercept.svg" alt="${esc(text['button-intercept'] || 'Intercept')}" title="${esc(text['button-intercept'] || 'Intercept')}" onclick="action_intercept_icon('${call_uuid_js}', '${esc(num)}')">`
+				: '') +
+			(permissions.operator_panel_hangup
+				? `<img class="op-ext-action-icon" src="../operator_panel/resources/images/kill.png" alt="${esc(text['button-hangup'] || 'Hangup')}" title="${esc(text['button-hangup_caller'] || 'Hangup Caller')}" onclick="action_hangup_caller('${call_uuid_js}')">`
+				: '') +
+			`</div>`;
+	} else if (has_live_call) {
+		const can_monitor_this_call = can_monitor_call_with_my_extensions(call_uuid || '');
+		// Active/held call: normal action icons
+		live_actions_html = `<div class="op-ext-call-actions">` +
 			(permissions.operator_panel_record
 				? `<img class="op-ext-action-icon" src="${record_icon}" alt="${esc(text['button-record'] || 'Record')}" title="${esc(text['button-record'] || 'Record')}" onclick="action_record('${call_uuid_js}')">`
 				: '') +
 			(permissions.operator_panel_eavesdrop
 				? `<img class="op-ext-action-icon" src="../operator_panel/resources/images/eavesdrop.png" alt="${esc(text['button-eavesdrop'] || 'Eavesdrop')}" title="${esc(text['button-eavesdrop'] || 'Eavesdrop')}" draggable="true" ondragstart="on_eavesdrop_dragstart('${call_uuid_js}', event)" ondragend="on_drag_end()" onclick="action_eavesdrop('${call_uuid_js}')">`
 				: '') +
-			(permissions.operator_panel_coach
+			(permissions.active_call_whisper && can_monitor_this_call
 				? `<img class="op-ext-action-icon" src="../operator_panel/resources/images/whisper.svg" alt="${esc(text['button-whisper'] || 'Whisper')}" title="${esc(text['button-whisper'] || 'Whisper')}" onclick="action_whisper('${call_uuid_js}')">`
 				: '') +
-			(permissions.operator_panel_coach
+			(permissions.active_call_barge && can_monitor_this_call
 				? `<img class="op-ext-action-icon" src="../operator_panel/resources/images/barge.svg" alt="${esc(text['button-barge'] || 'Barge')}" title="${esc(text['button-barge'] || 'Barge')}" onclick="action_barge('${call_uuid_js}')">`
 				: '') +
 			(permissions.operator_panel_hangup
 				? `<img class="op-ext-action-icon" src="../operator_panel/resources/images/kill.png" alt="${esc(text['button-hangup'] || 'Hangup')}" title="${esc(text['button-hangup'] || 'Hangup')}" onclick="action_hangup('${call_uuid_js}')">`
 				: '') +
-			`</div>`
-		: '';
+			`</div>`;
+	}
 
-	return `<div class="op-ext-block ${css_state}${mine_cls}" id="ext_block_${esc(num)}"` +
+	return `<div class="op-ext-block ${css_state}${mine_cls}"` +
 		` data-extension="${esc(num)}"${data_uuid}` +
 		` data-can-receive-originate="${can_receive_originate ? 'true' : 'false'}"` +
 		drag_attrs +
 		` ondragover="on_ext_dragover(event)"` +
 		` ondragleave="event.currentTarget.classList.remove('op-ext-drop-over')"` +
-		` ondrop="on_ext_drop('${esc(num)}', event)">` +
-		`<div class="op-ext-icon" title="${esc(status_hover)}"><img class="op-ext-status-icon" src="../operator_panel/resources/images/${status_icon}.png" width="28" height="28" alt="${esc(status_hover)}"></div>` +
+		` ondrop="on_ext_drop('${esc(num)}', event)"` +
+		` oncontextmenu="on_ext_contextmenu(event, '${esc(num)}')">` +
+		(ext.contact_image
+			? `<div class="op-ext-icon" title="${esc(status_hover)}"><div class="op-ext-contact-photo" style="background-image: url('/core/contacts/contact_attachment.php?id=${esc(ext.contact_image)}&action=download&sid=${esc(contact_image_sid)}')"></div></div>`
+			: `<div class="op-ext-icon" title="${esc(status_hover)}"><img class="op-ext-status-icon" src="../operator_panel/resources/images/${status_icon}.png" width="28" height="28" alt="${esc(status_hover)}"></div>`) +
 		`<div class="op-ext-info${has_live_call ? ' op-has-live-call' : ''}">` +
 		`<div class="op-ext-number">${esc(num)}</div>` +
 		dialpad_html +
 		(show_name ? `<div class="op-ext-name" title="${esc(raw_name)}">${esc(raw_name)}</div>` : '') +
-		(state_label ? `<div class="op-ext-state-info">${state_label}</div>` : '') +
+		(state_label ? `<div class="op-ext-state-info">${state_label_icon ? `<i class="${esc(state_label_icon)} op-ext-state-icon" aria-hidden="true"></i> ` : ''}${state_label}</div>` : '') +
 		live_call_meta_html +
 		live_actions_html +
 		`</div>` +
 		`</div>`;
+}
+
+function get_extension_block(ext_number, event) {
+	const target_num = ((ext_number || '') + '').trim();
+	if (!target_num) return null;
+
+	if (event && event.currentTarget && event.currentTarget.classList && event.currentTarget.classList.contains('op-ext-block')) {
+		const current_num = (event.currentTarget.getAttribute('data-extension') || '').trim();
+		if (current_num === target_num) return event.currentTarget;
+	}
+
+	const blocks = document.querySelectorAll('.op-ext-block[data-extension]');
+	for (const block of blocks) {
+		const candidate = (block.getAttribute('data-extension') || '').trim();
+		if (candidate === target_num) return block;
+	}
+
+	return null;
 }
 
 /**
@@ -1813,6 +3394,7 @@ function build_group_filter_buttons(group_keys) {
 	const targets = [
 		document.getElementById('group_filter_buttons'),
 		document.getElementById('group_filter_buttons_calls'),
+		document.getElementById('group_filter_buttons_parked'),
 		document.getElementById('group_filter_buttons_conferences'),
 		document.getElementById('group_filter_buttons_agents'),
 	].filter(Boolean);
@@ -1855,6 +3437,7 @@ function toggle_group_filter(btn) {
 
 	apply_extension_filters();
 	apply_calls_filters();
+	apply_parked_filters();
 	apply_conferences_filters();
 	apply_agents_filters();
 }
@@ -1866,29 +3449,42 @@ function matches_group_filter(group_key) {
 function apply_calls_filters() {
 	const container = document.getElementById('calls_container');
 	if (!container) return;
-	const table = container.querySelector('table.list');
-	if (!table) return;
+	const rows = container.querySelectorAll('tr.list-row');
+	if (!rows.length) return;
 
 	const filter_text = (((document.getElementById('calls_text_filter') || {}).value) || '').trim().toLowerCase();
-	let visible_count = 0;
-	table.querySelectorAll('tr.list-row').forEach(row => {
+	let visible_total = 0;
+	rows.forEach(row => {
 		const group_key = row.getAttribute('data-group-key') || '';
 		const group_ok = matches_group_filter(group_key);
 		const text_ok = !filter_text || (row.textContent || '').toLowerCase().indexOf(filter_text) !== -1;
 		const show = group_ok && text_ok;
 		row.style.display = show ? '' : 'none';
-		if (show) visible_count++;
+		if (show) visible_total++;
+	});
+
+	container.querySelectorAll('.op-calls-card').forEach(card => {
+		const card_rows = card.querySelectorAll('tbody tr.list-row');
+		let card_visible = 0;
+		card_rows.forEach(row => {
+			if (row.style.display !== 'none') card_visible++;
+		});
+		const card_empty = card.querySelector('.op-calls-empty');
+		if (card_empty) {
+			card_empty.style.display = card_visible === 0 ? '' : 'none';
+		}
 	});
 
 	let empty = container.querySelector('.op-empty-filter-result');
-	if (visible_count === 0) {
+	if (visible_total === 0) {
 		if (!empty) {
 			empty = document.createElement('p');
 			empty.className = 'text-muted op-empty-filter-result';
 			empty.textContent = text['label-no_calls_active'] || 'No active calls.';
 			container.appendChild(empty);
 		}
-	} else if (empty) {
+	}
+	else if (empty) {
 		empty.remove();
 	}
 }
@@ -1915,6 +3511,36 @@ function apply_conferences_filters() {
 			empty = document.createElement('p');
 			empty.className = 'text-muted op-empty-filter-result';
 			empty.textContent = text['label-no_conferences_active'] || 'No active conferences.';
+			container.appendChild(empty);
+		}
+	} else if (empty) {
+		empty.remove();
+	}
+}
+
+function apply_parked_filters() {
+	const container = document.getElementById('parked_container');
+	if (!container) return;
+	const table = container.querySelector('table.list');
+	if (!table) return;
+
+	const filter_text = (((document.getElementById('parked_text_filter') || {}).value) || '').trim().toLowerCase();
+	let visible_count = 0;
+	table.querySelectorAll('tr.list-row').forEach(row => {
+		const group_key = row.getAttribute('data-group-key') || '';
+		const group_ok = matches_group_filter(group_key);
+		const text_ok = !filter_text || (row.textContent || '').toLowerCase().indexOf(filter_text) !== -1;
+		const show = group_ok && text_ok;
+		row.style.display = show ? '' : 'none';
+		if (show) visible_count++;
+	});
+
+	let empty = container.querySelector('.op-empty-filter-result');
+	if (visible_count === 0) {
+		if (!empty) {
+			empty = document.createElement('p');
+			empty.className = 'text-muted op-empty-filter-result';
+			empty.textContent = text['label-no_parked_calls'] || 'No parked calls';
 			container.appendChild(empty);
 		}
 	} else if (empty) {
@@ -1962,7 +3588,8 @@ function apply_extension_filters() {
 	document.querySelectorAll('.op-group-card').forEach(card => {
 		const key = card.getAttribute('data-group-key') || '';
 		// Group filter
-		const group_visible = active_group_filters.size === 0 || active_group_filters.has(key);
+		const my_extensions_always_visible = key === '__my__' && !my_extensions_button_visible;
+		const group_visible = my_extensions_always_visible || active_group_filters.size === 0 || active_group_filters.has(key);
 		card.classList.toggle('op-hidden', !group_visible);
 
 		if (group_visible && filter_text) {
@@ -2073,6 +3700,7 @@ function render_extensions_tab() {
 	if (all.length === 0) {
 		if (my_container) my_container.innerHTML = '';
 		container.innerHTML = `<p class="text-muted">${esc(text['label-no_extensions'] || 'No extensions found.')}</p>`;
+		render_parked_side_card();
 		set_filter_bar_visibility(false);
 		return;
 	}
@@ -2080,12 +3708,14 @@ function render_extensions_tab() {
 	// Group remaining extensions by call_group (case-insensitive)
 	const groups = new Map();
 	others.forEach(ext => {
-		const raw_group = (ext.call_group || '').trim();
-		const key = raw_group.toLowerCase() || '';
-		if (!groups.has(key)) {
-			groups.set(key, { display: raw_group ? to_title_case(raw_group) : '', exts: [] });
-		}
-		groups.get(key).exts.push(ext);
+		const group_entries = parse_call_group_entries(ext.call_group || '');
+		group_entries.forEach(group_entry => {
+			const key = group_entry.key;
+			if (!groups.has(key)) {
+				groups.set(key, { display: group_entry.display, exts: [] });
+			}
+			groups.get(key).exts.push(ext);
+		});
 	});
 
 	// Sort groups: named groups alphabetically, ungrouped last
@@ -2097,7 +3727,7 @@ function render_extensions_tab() {
 
 	// Build the list of all group keys for filters (including "my_extensions")
 	const filter_keys = [];
-	if (own.length > 0) {
+	if (own.length > 0 && my_extensions_button_visible) {
 		filter_keys.push({ key: '__my__', display: text['label-my_extensions'] || 'My Extensions' });
 	}
 	sorted_keys.forEach(key => {
@@ -2136,6 +3766,7 @@ function render_extensions_tab() {
 			my_container.innerHTML = '';
 		}
 	}
+	render_parked_side_card();
 
 	// Render other groups into the main container
 	let html = '';
@@ -2191,6 +3822,82 @@ function schedule_extensions_render() {
 	extensions_render_debounce = setTimeout(render_extensions_tab, 120);
 }
 
+function on_calls_panel_drag_start(event, view_key) {
+	dragged_calls_panel_view = ((view_key || '') + '').trim().toLowerCase();
+	if (!calls_layout_view_keys.includes(dragged_calls_panel_view)) {
+		dragged_calls_panel_view = '';
+		return;
+	}
+
+	if (event && event.dataTransfer) {
+		event.dataTransfer.effectAllowed = 'move';
+		event.dataTransfer.setData('text/plain', dragged_calls_panel_view);
+	}
+
+	const card = event && event.target ? event.target.closest('.op-calls-card') : null;
+	if (card) card.classList.add('op-calls-card-dragging');
+	const layout = document.querySelector('.op-calls-layout');
+	if (layout) layout.classList.add('op-calls-layout-dragging');
+
+	/* Cache bounding rects of all slot elements for hit-testing during drag.
+	 * This avoids relying on e.target / pointer-events which are unreliable during drag. */
+	_op_calls_slot_rects = [];
+	document.querySelectorAll('.op-calls-slot').forEach(function(el) {
+		_op_calls_slot_rects.push({ el: el, rect: el.getBoundingClientRect() });
+	});
+
+	/* Attach a single document-level dragover handler for destination-slot highlighting. */
+	if (_op_calls_doc_drag_handler) {
+		document.removeEventListener('dragover', _op_calls_doc_drag_handler);
+	}
+	_op_calls_doc_drag_handler = _op_calls_panel_doc_drag;
+	document.addEventListener('dragover', _op_calls_doc_drag_handler);
+}
+
+/* on_calls_panel_drag_enter / drag_over / drag_leave are no longer wired to slot elements.
+ * Highlighting is handled entirely by the document-level _op_calls_panel_doc_drag listener
+ * attached in on_calls_panel_drag_start and removed in on_calls_panel_drag_end.
+ * These stubs are kept so any legacy references do not throw. */
+function on_calls_panel_drag_enter(event) {}
+function on_calls_panel_drag_over(event) {}
+function on_calls_panel_drag_leave(event) {}
+
+function on_calls_panel_drop(event, slot_key) {
+	event.preventDefault();
+
+	if (!dragged_calls_panel_view) { clear_calls_panel_slot_over(); return; }
+	/* Resolve drop slot using bounding-rect hit test, fall back to inline slot_key */
+	const hit = _op_calls_slot_from_point(event.clientX, event.clientY);
+	const resolved_slot_key = (hit && hit.el && hit.el.dataset && hit.el.dataset.slotKey)
+		? hit.el.dataset.slotKey
+		: slot_key;
+	const moved = move_calls_panel_view_to_slot(dragged_calls_panel_view, resolved_slot_key);
+	on_calls_panel_drag_end(event);
+	if (moved) render_calls_tab();
+}
+
+function on_calls_panel_drag_end(event) {
+	const card = event && event.target ? event.target.closest('.op-calls-card') : null;
+	if (card) card.classList.remove('op-calls-card-dragging');
+	clear_calls_panel_slot_over();
+	document.querySelectorAll('.op-calls-card-dragging').forEach(el => el.classList.remove('op-calls-card-dragging'));
+	const layout = document.querySelector('.op-calls-layout');
+	if (layout) layout.classList.remove('op-calls-layout-dragging');
+	dragged_calls_panel_view = '';
+	/* Remove the document-level highlight listener added in on_calls_panel_drag_start */
+	if (_op_calls_doc_drag_handler) {
+		document.removeEventListener('dragover', _op_calls_doc_drag_handler);
+		_op_calls_doc_drag_handler = null;
+	}
+	_op_calls_slot_rects = [];
+	_op_calls_highlighted_slot = null;
+	/* Fire any render that was deferred while we were dragging */
+	if (_op_calls_render_deferred) {
+		_op_calls_render_deferred = false;
+		render_calls_tab();
+	}
+}
+
 /**
  * Called on dragstart of a call row; stores the dragged UUID.
  * @param {string} uuid
@@ -2201,9 +3908,14 @@ function on_drag_call(uuid, event) {
 	dragged_call_source_extension = null;
 	dragged_extension = null; // Not dragging an extension
 	dragged_eavesdrop_uuid = null;
+	dragged_parked_uuid = null;
 	event.dataTransfer.setData('text/plain', uuid);
 	event.dataTransfer.effectAllowed = 'move';
 	set_drag_visual_state(true);
+}
+
+function can_drop_into_parked_box() {
+	return !!(dragged_call_uuid || dragged_eavesdrop_uuid === null && dragged_extension === null && dragged_parked_uuid === null);
 }
 
 /**
@@ -2232,11 +3944,105 @@ function on_ext_dragstart(ext_number, event) {
 	}
 
 	dragged_eavesdrop_uuid = null;
+	dragged_parked_uuid = null;
+	set_drag_visual_state(true);
+}
+
+/**
+ * Called on dragstart of a parked call row; stores the parked UUID.
+ * @param {string} uuid
+ * @param {DragEvent} event
+ */
+function on_drag_parked(uuid, event) {
+	dragged_parked_uuid = uuid;
+	dragged_call_uuid = null;
+	dragged_call_source_extension = null;
+	dragged_extension = null;
+	dragged_eavesdrop_uuid = null;
+	event.dataTransfer.setData('text/plain', uuid);
+	event.dataTransfer.effectAllowed = 'move';
 	set_drag_visual_state(true);
 }
 
 function on_drag_end() {
+	dragged_parked_uuid = null;
+	document.querySelectorAll('.op-parked-drop-over').forEach(el => el.classList.remove('op-parked-drop-over'));
 	set_drag_visual_state(false);
+}
+
+function on_parked_dragover(event) {
+	const can_drop = !!dragged_call_uuid;
+	if (!can_drop) return;
+	event.preventDefault();
+	event.dataTransfer.dropEffect = 'move';
+	const target = event.currentTarget;
+	if (target) target.classList.add('op-parked-drop-over');
+}
+
+function on_parked_dragleave(event) {
+	const target = event.currentTarget;
+	if (target) target.classList.remove('op-parked-drop-over');
+}
+
+function on_parked_drop(event) {
+	event.preventDefault();
+	const target = event.currentTarget;
+	if (target) target.classList.remove('op-parked-drop-over');
+	set_drag_visual_state(false);
+
+	if (!dragged_call_uuid || !park_destination) return;
+
+	const uuid = dragged_call_uuid;
+	const source_ext = dragged_call_source_extension;
+	dragged_call_uuid = null;
+	dragged_call_source_extension = null;
+	dragged_eavesdrop_uuid = null;
+	dragged_extension = null;
+	dragged_parked_uuid = null;
+
+	const payload = { uuid, destination: park_destination, context: domain_name };
+	// Parking leg rules:
+	// - Inbound call: park A-leg
+	// - Outbound call: park B-leg
+	// - Local ext-to-ext: park dragged extension
+	if (source_ext) {
+		const call = calls_map.get(uuid);
+		const ext = String(source_ext || '').trim();
+		const caller_num = ((call && (call.caller_caller_id_number || call.caller_id_number || '')) + '').trim();
+		const dest_num = ((call && call.caller_destination_number) + '').trim();
+
+		const caller_is_extension = caller_num !== '' && extensions_map.has(caller_num);
+		const dest_is_extension = dest_num !== '' && extensions_map.has(dest_num);
+
+		const call_presence = (((call || {}).channel_presence_id || '').split('@')[0] || '').trim();
+		const fs_direction = ((((call || {}).call_direction || (call || {}).variable_call_direction || '') + '')).toLowerCase();
+		let direction_raw = '';
+		if (dest_num === ext && caller_num !== ext && caller_num) {
+			direction_raw = 'inbound';
+		} else if (caller_num === ext && dest_num !== ext && dest_num) {
+			direction_raw = 'outbound';
+		} else if (call_presence === ext && fs_direction) {
+			direction_raw = (fs_direction === 'outbound') ? 'inbound' : 'outbound';
+		} else {
+			direction_raw = fs_direction;
+		}
+
+		const peer_number = call ? resolve_peer_number_for_leg(call, ext, direction_raw) : '';
+		const peer_is_extension = peer_number !== '' && peer_number !== ext && extensions_map.has(peer_number);
+		const is_local_extension_call = (caller_is_extension && dest_is_extension) || peer_is_extension;
+
+		if (!is_local_extension_call) {
+			payload.bleg = true;
+		}
+	}
+	send_action('transfer', payload)
+		.then(() => {
+			// Multiple retries: FreeSWITCH may need time to complete the park
+			setTimeout(load_parked_snapshot, 600);
+			setTimeout(load_parked_snapshot, 1500);
+			setTimeout(load_parked_snapshot, 3000);
+		})
+		.catch(console.error);
 }
 
 function set_drag_visual_state(is_dragging) {
@@ -2251,7 +4057,7 @@ function toggle_ext_dialpad(ext_number, event) {
 		event.stopPropagation();
 	}
 
-	const row = document.getElementById(`ext_block_${ext_number}`);
+	const row = get_extension_block(ext_number, event);
 	if (!row) return;
 
 	const input = row.querySelector('.op-ext-dial-input');
@@ -2265,6 +4071,7 @@ function toggle_ext_dialpad(ext_number, event) {
 	}
 
 	input.classList.remove('d-none');
+		init_contact_autocomplete(input);
 	setTimeout(() => input.focus(), 10);
 }
 
@@ -2275,7 +4082,7 @@ function submit_ext_dial(ext_number, event) {
 		event.stopPropagation();
 	}
 
-	const row = document.getElementById(`ext_block_${ext_number}`);
+	const row = get_extension_block(ext_number, event);
 	if (!row) return;
 
 	const input = row.querySelector('.op-ext-dial-input');
@@ -2302,12 +4109,12 @@ function submit_ext_dial(ext_number, event) {
  */
 function on_ext_dragover(event) {
 	const can_receive_originate = event.currentTarget.dataset.canReceiveOriginate === 'true';
-	const can_drop = dragged_call_uuid || dragged_eavesdrop_uuid || (dragged_extension && can_receive_originate);
+	const can_drop = dragged_call_uuid || dragged_parked_uuid || dragged_eavesdrop_uuid || (dragged_extension && can_receive_originate);
 	if (!can_drop) return;
 
 	event.preventDefault();
 	// Determine drop effect based on what's being dragged
-	event.dataTransfer.dropEffect = dragged_call_uuid ? 'move' : 'copy';
+	event.dataTransfer.dropEffect = (dragged_call_uuid || dragged_parked_uuid) ? 'move' : 'copy';
 	event.currentTarget.classList.add('op-ext-drop-over');
 }
 
@@ -2321,6 +4128,25 @@ function on_ext_drop(ext_number, event) {
 	event.currentTarget.classList.remove('op-ext-drop-over');
 	set_drag_visual_state(false);
 
+	// When an extension block is dropped onto a ringing target, show the
+	// action chooser modal regardless of whether the source ext has a call.
+	const target_is_ringing = event.currentTarget.classList.contains('op-ext-ringing');
+	const target_call_uuid  = event.currentTarget.dataset.callUuid || '';
+	const from_ext_block    = dragged_extension || (dragged_call_uuid && dragged_call_source_extension) || '';
+
+	if (target_is_ringing && target_call_uuid && from_ext_block) {
+		const from_ext = dragged_extension || dragged_call_source_extension;
+		dragged_call_uuid = null;
+		dragged_call_source_extension = null;
+		dragged_extension = null;
+		dragged_eavesdrop_uuid = null;
+		dragged_parked_uuid = null;
+		if (from_ext && from_ext !== ext_number) {
+			show_ringing_action_modal(target_call_uuid, from_ext, ext_number);
+			return;
+		}
+	}
+
 	// Determine what was dropped and perform the appropriate action
 	if (dragged_call_uuid) {
 		// Transfer an existing call to the destination extension
@@ -2329,6 +4155,7 @@ function on_ext_drop(ext_number, event) {
 		dragged_call_uuid = null;
 		dragged_call_source_extension = null;
 		dragged_eavesdrop_uuid = null;
+		dragged_parked_uuid = null;
 		dragged_extension = null;
 		if (!uuid || !ext_number) return;
 		if (source_ext && source_ext === ext_number) return;
@@ -2336,7 +4163,26 @@ function on_ext_drop(ext_number, event) {
 		// leg; use -bleg so FreeSWITCH transfers the *other* leg (the caller).
 		const payload = { uuid, destination: ext_number, context: domain_name };
 		if (source_ext) payload.bleg = true;
-		send_action('transfer', payload)
+		const action = get_transfer_action_from_button();
+		send_action(action, payload)
+			.catch(console.error);
+	} else if (dragged_parked_uuid) {
+		const uuid = dragged_parked_uuid;
+		dragged_parked_uuid = null;
+		dragged_call_uuid = null;
+		dragged_call_source_extension = null;
+		dragged_eavesdrop_uuid = null;
+		dragged_extension = null;
+		if (!uuid || !ext_number) return;
+		// Remove from parked map immediately for responsive UI
+		remove_parked_call_by_uuid(uuid);
+		render_parked_side_card();
+		render_parked_tab();
+		send_action('transfer', { uuid, destination: ext_number, context: domain_name })
+			.then(() => {
+				setTimeout(load_parked_snapshot, 600);
+				setTimeout(load_parked_snapshot, 1500);
+			})
 			.catch(console.error);
 	} else if (dragged_eavesdrop_uuid) {
 		// Eavesdrop an existing call using dropped extension as destination
@@ -2344,6 +4190,7 @@ function on_ext_drop(ext_number, event) {
 		dragged_eavesdrop_uuid = null;
 		dragged_call_uuid = null;
 		dragged_call_source_extension = null;
+		dragged_parked_uuid = null;
 		dragged_extension = null;
 		if (!uuid || !ext_number) return;
 		send_action('eavesdrop', { uuid, destination: ext_number, destination_extension: ext_number })
@@ -2358,8 +4205,10 @@ function on_ext_drop(ext_number, event) {
 		dragged_extension = null;
 		dragged_eavesdrop_uuid = null;
 		dragged_call_source_extension = null;
-		const can_receive_originate = event.currentTarget.dataset.canReceiveOriginate === 'true';
+		dragged_parked_uuid = null;
 		if (!from_ext || !ext_number || from_ext === ext_number) return; // Ignore self-drop
+
+		const can_receive_originate = event.currentTarget.dataset.canReceiveOriginate === 'true';
 		if (!can_receive_originate) {
 			show_toast(text['label-extension_unavailable'] || 'Destination extension is unavailable.', 'warning');
 			return;

@@ -254,7 +254,7 @@
 	echo "		<input type='hidden' name='status' value='".escape($status ?? '')."'>\n";
 	echo "		<input type='hidden' name='caller_id_number' value='".escape($caller_id_number ?? '')."'>\n";
 	echo "		<input type='hidden' name='caller_destination' value='".escape($caller_destination ?? '')."'>\n";
-	echo "		<input type='hidden' name='extension_uuid' value='".escape($extension_uuid ?? '')."'>\n";
+	echo "		<input type='hidden' name='extension_uuids[]' value='".escape($extension_uuids ?? '')."'>\n";
 	echo "		<input type='hidden' name='destination_number' value='".escape($destination_number ?? '')."'>\n";
 	echo "		<input type='hidden' name='context' value='".escape($context ?? '')."'>\n";
 	echo "		<input type='hidden' name='answer_stamp_begin' value='".escape($answer_stamp_begin ?? '')."'>\n";
@@ -714,10 +714,6 @@
 		echo "</form>";
 	}
 
-//mod paging parameters for inclusion in column sort heading links
-	$param = substr($param, 1); //remove leading '&'
-	$param = substr($param, 0, strrpos($param, '&order_by=')); //remove trailing order by
-
 //column overflow setting
 	echo "<style>\n";
 	if ($settings->get('cdr', 'column_overflow', 'hidden') == 'scroll') {
@@ -1127,7 +1123,7 @@
 						$content .= "	<td class='middle no-wrap hide-sm-dn'><a href='".$list_row_url."'>".escape($hangup_cause)."</a></td>\n";
 					}
 					$content .= "</tr>\n";
-				//show the leg b only to those with the permission
+				//show the leg b only to those with permission
 					if ($row['leg'] == 'a') {
 						echo $content;
 					}
@@ -1149,7 +1145,7 @@
 	echo "</form>\n";
 
 //store last search/sort query parameters in session
-	$_SESSION['xml_cdr']['last_query'] = $_SERVER["QUERY_STRING"];
+	$_SESSION['xml_cdr']['last_query'] = $query_string;
 
 //show the footer
 	require_once "resources/footer.php";

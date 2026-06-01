@@ -19,7 +19,7 @@
 	<link rel='stylesheet' type='text/css' href='{$project_path}/resources/bootstrap/css/bootstrap-tempusdominus.min.css.php'>
 	<link rel='stylesheet' type='text/css' href='{$project_path}/resources/bootstrap/css/bootstrap-colorpicker.min.css.php'>
 	<link rel='stylesheet' type='text/css' href='{$project_path}/resources/fontawesome/css/all.min.css.php'>
-	<link rel='stylesheet' type='text/css' href='{$project_path}/themes/default/css.php?updated=202603110200'>
+	<link rel='stylesheet' type='text/css' href='{$project_path}/themes/default/css.php?updated=202605220330'>
 {*//link to custom css file *}
 	{if !empty($settings.theme.custom_css)}
 		<link rel='stylesheet' type='text/css' href='{$settings.theme.custom_css}'>
@@ -795,7 +795,24 @@
 					var input = document.createElement('input');
 					input.type = 'text';
 					input.className = 'formfld domain-search-input';
-					input.placeholder = '{/literal}{$text.label_search_domains}{literal}...';
+					input.placeholder = '{/literal}{$text.label_search_domains}{literal}..';
+
+					var clear_button = document.createElement('button');
+					clear_button.type = 'button';
+					clear_button.className = 'domain-search-clear';
+					clear_button.innerHTML = '&times;';
+					clear_button.setAttribute('aria-label', 'Clear search');
+					picker.appendChild(clear_button);
+
+					clear_button.addEventListener('click', function(e) {
+						e.preventDefault();
+						e.stopPropagation();
+						input.value = '';
+						active_index = -1;
+						clear_button.style.display = 'none';
+						render_results();
+						input.focus();
+					});
 
 					var results = document.createElement('div');
 					results.className = 'domain-search-results';
@@ -825,12 +842,16 @@
 							if (selected_option && selected_option.value !== '') {
 								return selected_option.text || selected_option.innerText || '';
 							}
+							if (selected_option && selected_option.value === '' && selected_option.innerText == '{/literal}{$text.label_global}{literal}') {
+								return selected_option.text || selected_option.innerText || '';
+							}
 						}
 						return '';
 					}
 
 					function sync_input_to_select() {
 						input.value = get_selected_label();
+						clear_button.style.display = (input.value.trim() !== '') ? 'inline-flex' : 'none';
 					}
 
 					// Results panel is on document.body; match .formfld / theme input typography
@@ -948,6 +969,9 @@
 							}
 							results.appendChild(row);
 						}
+						// Toggle clear button visibility based on current input
+						clear_button.style.display = (input.value.trim() !== '') ? 'inline-flex' : 'none';
+
 						open_results();
 						window.requestAnimationFrame(position_results_panel);
 					}
@@ -1467,6 +1491,7 @@
 			btn_toggle = document.getElementById("btn_toggle");
 			btn_delete = document.getElementById("btn_delete");
 			btn_download = document.getElementById("btn_download");
+			btn_reload = document.getElementById("btn_reload");
 			btn_transcribe = document.getElementById("btn_transcribe");
 			any_revealed = document.getElementsByClassName('revealed');
 			if (checked == true) {
@@ -1474,6 +1499,7 @@
 				if (btn_toggle) { btn_toggle.style.display = "inline"; }
 				if (btn_delete) { btn_delete.style.display = "inline"; }
 				if (btn_download) { btn_download.style.display = "inline"; }
+				if (btn_reload) { btn_reload.style.display = "inline"; }
 				if (btn_transcribe) { btn_transcribe.style.display = "inline"; }
 				if (any_revealed) { [...any_revealed].map(btn => btn.style.display = "inline"); }
 			}
@@ -1677,6 +1703,7 @@
 	{*//domain selector *}
 	function search_domains(element_id) {
 		var xhttp = new XMLHttpRequest();
+		var obj, domain_uuid, domain_name, link_label;
 		xhttp.onreadystatechange = function() {
 			//if (this.readyState == 4 && this.status == 200) {
 			//	document.getElementById(element_id).innerHTML = this.responseText;
@@ -1750,7 +1777,7 @@
 				}
 			}
 		};
-		search = document.getElementById('domains_search');
+		var search = document.getElementById('domains_search');
 		if (search.value) {
 			//xhttp.open("GET", "/core/domains/domain_list.php?search="+search.value, true);
 			xhttp.open("GET", "/core/domains/domain_json.php?search="+search.value+"&{$domain_json_token_name}={$domain_json_token_hash}", true);

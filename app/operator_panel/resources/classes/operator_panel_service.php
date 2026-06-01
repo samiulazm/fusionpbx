@@ -172,14 +172,19 @@ class operator_panel_service extends base_websocket_system_service implements we
 	const permission_map = [
 		// Call actions
 		'hangup'       => 'operator_panel_hangup',
+		'hangup_caller' => 'operator_panel_hangup',
 		'transfer'     => 'operator_panel_manage',
+		'transfer_attended' => 'operator_panel_transfer_attended',
+		'transfer_attended_complete' => 'operator_panel_transfer_attended',
+		'transfer_attended_cancel' => 'operator_panel_transfer_attended',
 		'eavesdrop'    => 'operator_panel_eavesdrop',
-		'whisper'      => 'operator_panel_coach',
-		'barge'        => 'operator_panel_coach',
+		'whisper'      => 'active_call_whisper',
+		'barge'        => 'active_call_barge',
 		'record'       => 'operator_panel_record',
 		'recording_state' => 'operator_panel_record',
 		'registrations_state' => 'operator_panel_view',
 		'originate'    => 'operator_panel_originate',
+		'intercept'    => 'operator_panel_manage',
 		// Conference member actions
 		'mute'         => 'operator_panel_manage',
 		'unmute'       => 'operator_panel_manage',
@@ -206,6 +211,18 @@ class operator_panel_service extends base_websocket_system_service implements we
 
 	/** @var int Seconds between agent-stats broadcasts */
 	protected $agent_stats_interval;
+
+	/** @var int Unix timestamp of the last agent-stats broadcast attempt */
+	protected $last_agent_stats_broadcast_at = 0;
+
+	/** @var int Minimum seconds between immediate maintenance-triggered broadcasts */
+	protected $agent_stats_min_broadcast_spacing = 2;
+
+	/** @var int Seconds before a per-queue callcenter command is aborted */
+	protected $agent_stats_command_timeout = 2;
+
+	/** @var string Cached domain scope for agent-stats broadcast */
+	protected $agent_stats_domain_name = '';
 
 	/** @var string Debug permissions mode: 'off', 'bytes', or 'full' */
 	protected $debug_show_permissions_mode;
@@ -262,6 +279,7 @@ class operator_panel_service extends base_websocket_system_service implements we
 		$this->on_topic('calls_active',        [$this, 'request_calls_active']);
 		$this->on_topic('conferences_active',  [$this, 'request_conferences_active']);
 		$this->on_topic('agents_active',       [$this, 'request_agents_active']);
+		$this->on_topic('parked_active',       [$this, 'request_parked_active']);
 		// Action handler (all mutations)
 		$this->on_topic('action',              [$this, 'handle_action']);
 		// Keep-alive
@@ -277,7 +295,7 @@ class operator_panel_service extends base_websocket_system_service implements we
 	 *
 	 * @return void
 	 */
-	protected function reload_settings(): void {
+	public function reload_settings(): void {
 		// Ensure reload is idempotent by removing stale listener/timers before re-registering.
 		if (!empty($this->switch_socket)) {
 			$this->remove_listener($this->switch_socket);
@@ -443,7 +461,7 @@ class operator_panel_service extends base_websocket_system_service implements we
 				$this->broadcast_call_event($event_message, $topic);
 				break;
 
-			case 'valet_parking':
+			case 'valet_parking::info':
 				$this->broadcast_call_event($event_message, 'valet_info');
 				break;
 
@@ -508,7 +526,7 @@ class operator_panel_service extends base_websocket_system_service implements we
 
 			$sql = "SELECT e.extension_uuid, e.extension, e.effective_caller_id_name, e.effective_caller_id_number, "
 				 . "e.description, e.call_group, e.do_not_disturb, e.user_context, e.enabled, "
-				 . "COALESCE(vm.voicemail_enabled, 'false') AS voicemail_enabled "
+				 . "COALESCE(vm.voicemail_enabled, false)::text AS voicemail_enabled "
 				 . "FROM v_extensions AS e "
 				 . "LEFT JOIN v_domains AS d ON e.domain_uuid = d.domain_uuid "
 				 . "LEFT JOIN v_voicemails AS vm ON vm.domain_uuid = e.domain_uuid "
@@ -528,14 +546,19 @@ class operator_panel_service extends base_websocket_system_service implements we
 		$user_status_map = [];
 		try {
 			$t_us0 = microtime(true);
-			$sql = "SELECT e.extension, eu.user_uuid, COALESCE(u.user_status, 'Logged Out') AS user_status "
+			$sql = "SELECT e.extension, eu.user_uuid, COALESCE(u.user_status, '') AS user_status,"
+				 . " ca.contact_attachment_uuid AS contact_image "
 				 . "FROM v_extensions AS e "
 				 . "LEFT JOIN v_domains AS d ON e.domain_uuid = d.domain_uuid "
 				 . "LEFT JOIN ("
-				 . "SELECT extension_uuid, MIN(user_uuid) AS user_uuid "
-				 . "FROM v_extension_users GROUP BY extension_uuid"
+				 . "SELECT DISTINCT ON (extension_uuid) extension_uuid, user_uuid "
+				 . "FROM v_extension_users ORDER BY extension_uuid"
 				 . ") AS eu ON eu.extension_uuid = e.extension_uuid "
 				 . "LEFT JOIN v_users AS u ON u.user_uuid = eu.user_uuid "
+				 . "LEFT JOIN v_contact_attachments AS ca ON ca.contact_uuid = u.contact_uuid "
+				 . "AND ca.attachment_primary = true "
+				 . "AND ca.attachment_filename IS NOT NULL "
+				 . "AND ca.attachment_content IS NOT NULL "
 				 . "WHERE d.domain_name = :domain_name AND e.enabled = 'true'";
 
 			$rows = $database->select($sql, [':domain_name' => $domain_name], 'all');
@@ -551,8 +574,9 @@ class operator_panel_service extends base_websocket_system_service implements we
 				$ext_num = $row['extension'] ?? '';
 				if ($ext_num === '') continue;
 				$user_status_map[$ext_num] = [
-					'user_uuid' => $row['user_uuid'] ?? null,
-					'user_status' => $row['user_status'] ?? 'Logged Out',
+					'user_uuid'     => $row['user_uuid'] ?? null,
+					'user_status'   => $row['user_status'] ?? '',
+					'contact_image' => $row['contact_image'] ?? null,
 				];
 			}
 
@@ -568,6 +592,7 @@ class operator_panel_service extends base_websocket_system_service implements we
 		$registered_map = [];
 		try {
 			$t_reg0 = microtime(true);
+			$normalized_domain_name = preg_replace('/:\d+$/', '', (string) $domain_name);
 			$this->debug('extensions_active trace [step4] fetching registrations via show registrations as json');
 			$reg_json = trim(event_socket::api('show registrations as json'));
 			$this->debug('extensions_active trace [step4] registrations api returned: bytes=' . strlen($reg_json)
@@ -576,9 +601,16 @@ class operator_panel_service extends base_websocket_system_service implements we
 			$reg_data = json_decode($reg_json, true);
 			if (is_array($reg_data) && !empty($reg_data['rows'])) {
 				foreach ($reg_data['rows'] as $row) {
-					$ext_num    = $row['reg_user'] ?? '';
-					$reg_domain = $row['realm']    ?? '';
-					if (!empty($ext_num) && $reg_domain === $domain_name) {
+					$ext_num = trim((string) ($row['reg_user'] ?? ''));
+					$reg_domain = preg_replace('/:\d+$/', '', trim((string) ($row['realm'] ?? '')));
+					if (strpos($ext_num, '@') !== false) {
+						[$ext_num, $parsed_domain] = array_pad(explode('@', $ext_num, 2), 2, '');
+						$ext_num = trim((string) $ext_num);
+						if ($reg_domain === '' && $parsed_domain !== '') {
+							$reg_domain = preg_replace('/:\d+$/', '', trim((string) $parsed_domain));
+						}
+					}
+					if ($ext_num !== '' && $reg_domain === $normalized_domain_name) {
 						$registered_map[$ext_num] = ($registered_map[$ext_num] ?? 0) + 1;
 					}
 				}
@@ -597,6 +629,7 @@ class operator_panel_service extends base_websocket_system_service implements we
 			$ext['registration_count']  = $registered_map[$ext_num] ?? 0;
 			$ext['user_uuid']           = $user_status_map[$ext_num]['user_uuid'] ?? null;
 			$ext['user_status']         = $user_status_map[$ext_num]['user_status'] ?? '';
+			$ext['contact_image']       = $user_status_map[$ext_num]['contact_image'] ?? null;
 		}
 		unset($ext);
 		$this->debug('extensions_active trace [step6] annotation complete: extensions=' . count($extensions));
@@ -675,7 +708,14 @@ class operator_panel_service extends base_websocket_system_service implements we
 			$mapped['channel_presence_id']           = $call['presence_id'] ?? '';
 			$mapped['caller_caller_id_name']         = $call['initial_cid_name'] ?? ($call['cid_name'] ?? '');
 			$mapped['caller_caller_id_number']       = $call['initial_cid_num'] ?? ($call['cid_num'] ?? '');
-			$mapped['caller_destination_number']     = $call['initial_dest'] ?? ($call['dest'] ?? '');
+			// Prefer the current destination (e.g. 104 for a voicemail leg) over
+			// the initial dialed number (e.g. 100 for a phone-originated leg).
+			// This matches what live CHANNEL_* events publish in
+			// caller_destination_number and lets the panel show calls routed to
+			// voicemail (or other redirects) going to the correct extension.
+			$current_dest = $call['dest'] ?? '';
+			$initial_dest = $call['initial_dest'] ?? '';
+			$mapped['caller_destination_number']     = ($current_dest !== '' ? $current_dest : $initial_dest);
 			$mapped['application']                   = $call['application'] ?? '';
 			$mapped['secure']                        = $call['secure'] ?? '';
 			$channels[] = $mapped;
@@ -708,6 +748,83 @@ class operator_panel_service extends base_websocket_system_service implements we
 			->payload($channels ?? [])
 			->service_name(self::get_service_name())
 			->topic('calls_active')
+			->status_string('ok')
+			->status_code(200)
+			->request_id($message->request_id())
+			->resource_id($message->resource_id())
+		;
+
+		websocket_client::send($this->ws_client->socket(), $response);
+	}
+
+	/**
+	 * Respond to a parked_active snapshot request.
+	 *
+	 * Uses valet_info to enumerate current parked slots for the subscriber's domain
+	 * and enriches each parked UUID with caller details.
+	 *
+	 * @param websocket_message $message
+	 *
+	 * @return void
+	 */
+	protected function request_parked_active(websocket_message $message): void {
+		$this->debug('parked_active snapshot requested');
+
+		$payload = $message->payload();
+		$domain_name = $payload['domain_name'] ?? '';
+		$parked = [];
+
+		if ($domain_name !== '') {
+			$valet_info = event_socket::api('valet_info park@' . $domain_name);
+			if ($valet_info !== false && is_string($valet_info)) {
+				$matches = [];
+				preg_match_all('/<extension uuid="(.*?)">(.*?)<\/extension>/s', $valet_info, $matches, PREG_SET_ORDER);
+				foreach ($matches as $row) {
+					$uuid = $row[1] ?? '';
+					$extension = trim((string)($row[2] ?? ''));
+					if ($uuid === '' || $extension === '') continue;
+
+					$caller_name = trim((string)event_socket::api('uuid_getvar ' . $uuid . ' caller_id_name'));
+					if ($caller_name === '_undef_') $caller_name = '';
+					$caller_number = trim((string)event_socket::api('uuid_getvar ' . $uuid . ' caller_id_number'));
+					if ($caller_number === '_undef_') $caller_number = '';
+					$parked_by = trim((string)event_socket::api('uuid_getvar ' . $uuid . ' referred_by_user'));
+					if ($parked_by === '' || $parked_by === '_undef_') {
+						$parked_by = trim((string)event_socket::api('uuid_getvar ' . $uuid . ' valet_parking_orbit_exten'));
+					}
+					if ($parked_by === '_undef_') $parked_by = '';
+					$original_destination = trim((string)event_socket::api('uuid_getvar ' . $uuid . ' destination_number'));
+					if ($original_destination === '_undef_') $original_destination = '';
+					$created_epoch = trim((string)event_socket::api('uuid_getvar ' . $uuid . ' caller_channel_created_time'));
+					if ($created_epoch === '' || $created_epoch === '_undef_') {
+						// Fall back to start_uepoch (microseconds) or start_epoch (seconds)
+						$created_epoch = trim((string)event_socket::api('uuid_getvar ' . $uuid . ' start_uepoch'));
+						if ($created_epoch === '' || $created_epoch === '_undef_') {
+							$created_epoch = trim((string)event_socket::api('uuid_getvar ' . $uuid . ' start_epoch'));
+							if ($created_epoch === '_undef_') $created_epoch = '';
+						}
+					}
+
+					$parked[] = [
+						'unique_id' => $uuid,
+						'event_name' => 'valet_parking::snapshot',
+						'action' => 'hold',
+						'valet_extension' => $extension,
+						'caller_caller_id_name' => $caller_name,
+						'caller_caller_id_number' => $caller_number,
+						'caller_destination_number' => $original_destination,
+						'variable_referred_by_user' => $parked_by,
+						'caller_channel_created_time' => $created_epoch,
+					];
+				}
+			}
+		}
+
+		$response = new websocket_message();
+		$response
+			->payload($parked)
+			->service_name(self::get_service_name())
+			->topic('parked_active')
 			->status_string('ok')
 			->status_code(200)
 			->request_id($message->request_id())
@@ -779,15 +896,26 @@ class operator_panel_service extends base_websocket_system_service implements we
 
 		$payload     = $message->payload();
 		$domain_name = $payload['domain_name'] ?? '';
+
+		// Sanitize domain name to help prevent injection in permission checks and ensure consistent filtering
+		$domain_name = self::sanitize_domain_name("$domain_name");
+		if ($domain_name !== '') {
+			$this->agent_stats_domain_name = $domain_name;
+		}
+
+		// Get the permissions from websocket_message
 		$permissions = $message->get_permissions();
 
+		// Get the agent stats for this domain only (busy servers can take too long to respond without the filter)
 		$agents = $this->get_all_agent_stats($domain_name);
 
+		// Filter message according to subscriber permissions
 		$is_supervisor = !empty($permissions['operator_panel_manage']);
 		$agent_name    = $this->get_agent_name_for_permission($permissions, $domain_name);
 		$filter        = new operator_panel_agent_filter($is_supervisor, $agent_name);
 		$filtered      = $filter->filter($agents);
 
+		// Create the response message
 		$response = new websocket_message();
 		$response
 			->payload($filtered)
@@ -799,6 +927,7 @@ class operator_panel_service extends base_websocket_system_service implements we
 			->resource_id($message->resource_id())
 		;
 
+		// Send the response to the connected client
 		websocket_client::send($this->ws_client->socket(), $response);
 	}
 
@@ -842,12 +971,108 @@ class operator_panel_service extends base_websocket_system_service implements we
 			return;
 		}
 
-		$result = $this->execute_action($action, $payload, $permissions);
+		$result = $this->execute_action($action, $payload);
 		$status_message = isset($result['message']) ? (string)$result['message'] : '';
 		$success = (bool)($result['success'] ?? false);
 		$extra_payload = $result;
 		unset($extra_payload['success'], $extra_payload['message']);
 		$this->send_action_response($message, $success, $status_message, $extra_payload);
+	}
+
+	/**
+	 * Normalize FreeSWITCH uuid_getvar output to a usable value.
+	 *
+	 * @param mixed $value
+	 *
+	 * @return string
+	 */
+	private function normalize_uuid_getvar($value): string {
+		$normalized = trim((string)$value);
+		if ($normalized === '' || $normalized === '_undef_') {
+			return '';
+		}
+		if (stripos($normalized, '-ERR') === 0) {
+			return '';
+		}
+		return $normalized;
+	}
+
+	/**
+	 * Resolve the peer leg UUID for a given leg UUID.
+	 *
+	 * @param string $uuid
+	 *
+	 * @return string
+	 */
+	private function get_peer_leg_uuid(string $uuid): string {
+		$refs = ['other_leg_unique_id', 'bridge_uuid', 'signal_bond'];
+		foreach ($refs as $ref) {
+			$peer_uuid = $this->normalize_uuid_getvar(event_socket::api("uuid_getvar $uuid $ref"));
+			if ($peer_uuid !== '' && $peer_uuid !== $uuid) {
+				return $peer_uuid;
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * True when an extension appears on the specified leg (presence/CID/destination).
+	 *
+	 * @param string $uuid
+	 * @param string $extension
+	 *
+	 * @return bool
+	 */
+	private function uuid_leg_has_extension(string $uuid, string $extension): bool {
+		if ($uuid === '' || $extension === '') {
+			return false;
+		}
+
+		$presence = $this->normalize_uuid_getvar(event_socket::api("uuid_getvar $uuid channel_presence_id"));
+		if ($presence !== '') {
+			$presence_ext = explode('@', $presence)[0] ?? '';
+			if (trim($presence_ext) === $extension) {
+				return true;
+			}
+		}
+
+		$dest = $this->normalize_uuid_getvar(event_socket::api("uuid_getvar $uuid caller_destination_number"));
+		if ($dest !== '' && $dest === $extension) {
+			return true;
+		}
+
+		$cid = $this->normalize_uuid_getvar(event_socket::api("uuid_getvar $uuid caller_caller_id_number"));
+		if ($cid !== '' && $cid === $extension) {
+			return true;
+		}
+
+		$caller_id_number = $this->normalize_uuid_getvar(event_socket::api("uuid_getvar $uuid caller_id_number"));
+		if ($caller_id_number !== '' && $caller_id_number === $extension) {
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * True when an extension participates in either leg of the target call.
+	 *
+	 * @param string $uuid
+	 * @param string $extension
+	 *
+	 * @return bool
+	 */
+	private function extension_in_call(string $uuid, string $extension): bool {
+		if ($this->uuid_leg_has_extension($uuid, $extension)) {
+			return true;
+		}
+
+		$peer_uuid = $this->get_peer_leg_uuid($uuid);
+		if ($peer_uuid !== '' && $this->uuid_leg_has_extension($peer_uuid, $extension)) {
+			return true;
+		}
+
+		return false;
 	}
 
 	/**
@@ -867,6 +1092,9 @@ class operator_panel_service extends base_websocket_system_service implements we
 		$member_id = $payload['member_id'] ?? '';
 		$direction = $payload['direction'] ?? '';
 
+		// Debug action execution attempt with all relevant parameters
+		$this->debug("Executing action: $action, uuid: $uuid, destination: $destination, context: $context, conference_name: $conference_name, member_id: $member_id, direction: $direction");
+
 		try {
 			switch ($action) {
 				case 'hangup':
@@ -876,17 +1104,113 @@ class operator_panel_service extends base_websocket_system_service implements we
 					event_socket::api("uuid_kill $uuid");
 					return ['success' => true, 'message' => 'Call terminated'];
 
+				case 'hangup_caller':
+					if (empty($uuid)) {
+						return ['success' => false, 'message' => 'UUID required'];
+					}
+					// Find the A-leg (caller) from the B-leg UUID
+					$a_leg = trim((string)event_socket::api("uuid_getvar $uuid other_leg_unique_id"));
+					if (empty($a_leg) || stripos($a_leg, '-ERR') !== false || $a_leg === '_undef_') {
+						$a_leg = trim((string)event_socket::api("uuid_getvar $uuid signal_bond"));
+					}
+					if (!empty($a_leg) && stripos($a_leg, '-ERR') === false && $a_leg !== '_undef_') {
+						event_socket::api("uuid_kill $a_leg");
+						$this->info("Hangup caller: killed A-leg $a_leg (B-leg was $uuid)");
+						return ['success' => true, 'message' => 'Caller terminated'];
+					}
+					// Fallback: kill the provided UUID
+					event_socket::api("uuid_kill $uuid");
+					return ['success' => true, 'message' => 'Call terminated'];
+
 				case 'transfer':
 					if (empty($uuid) || empty($destination)) {
 						return ['success' => false, 'message' => 'UUID and destination required'];
 					}
-					// Sanitize destination: digits, *, #, + only
 					if (!preg_match('/^[0-9*#+]+$/', $destination)) {
 						return ['success' => false, 'message' => 'Invalid destination'];
 					}
 					$bleg = !empty($payload['bleg']) ? '-bleg ' : '';
 					event_socket::api("uuid_transfer $uuid {$bleg}$destination XML $context");
 					return ['success' => true, 'message' => 'Call transferred'];
+
+				case 'transfer_attended':
+					if (empty($uuid) || empty($destination)) {
+						return ['success' => false, 'message' => 'UUID and destination required'];
+					}
+					if (!preg_match('/^[0-9*#+]+$/', $destination)) {
+						return ['success' => false, 'message' => 'Invalid destination'];
+					}
+					$xfer_domain = $domain_name !== '' ? $domain_name : $context;
+					$reply = trim((string)event_socket::api("uuid_broadcast $uuid att_xfer::user/$destination@$xfer_domain both"));
+					$this->debug("transfer_attended reply: $reply");
+					if (stripos($reply, '-ERR') !== false) {
+						return ['success' => false, 'message' => $reply];
+					}
+					return ['success' => true, 'message' => 'Attended transfer started'];
+				case 'transfer_attended_complete':
+					// Attended transfer — Step 2: Complete the transfer
+					// Bridge the parked caller to the destination (other side of operator's current call).
+					$parked_uuid = $payload['parked_uuid'] ?? '';
+					$operator_uuid_val = $payload['operator_uuid'] ?? '';
+					if (empty($parked_uuid) || empty($operator_uuid_val)) {
+						return ['success' => false, 'message' => 'parked_uuid and operator_uuid required'];
+					}
+
+					// Find the destination's channel (other side of operator's consultation call)
+					$dest_uuid = trim((string)event_socket::api("uuid_getvar $operator_uuid_val other_leg_unique_id"));
+					if (empty($dest_uuid) || stripos($dest_uuid, '-ERR') !== false || $dest_uuid === '_undef_') {
+						$dest_uuid = trim((string)event_socket::api("uuid_getvar $operator_uuid_val signal_bond"));
+					}
+
+					if (!empty($dest_uuid) && stripos($dest_uuid, '-ERR') === false && $dest_uuid !== '_undef_') {
+						// Destination answered — bridge parked caller to destination
+						event_socket::api("uuid_bridge $parked_uuid $dest_uuid");
+						// Disconnect operator cleanly
+						event_socket::api("uuid_kill $operator_uuid_val");
+						$this->info("Attended transfer complete: bridged $parked_uuid to $dest_uuid");
+						return ['success' => true, 'message' => 'Transfer completed'];
+					}
+
+					// Destination not yet answered — blind-transfer the parked caller instead
+					$dest_ext = $payload['destination'] ?? '';
+					if (!empty($dest_ext) && preg_match('/^[0-9*#+]+$/', $dest_ext)) {
+						event_socket::api("uuid_kill $operator_uuid_val");
+						$xfer_context = $payload['context'] ?? ($domain_name !== '' ? $domain_name : 'default');
+						event_socket::api("uuid_transfer $parked_uuid $dest_ext XML $xfer_context");
+						$this->info("Attended transfer complete (dest not answered): blind-transferred $parked_uuid to $dest_ext");
+						return ['success' => true, 'message' => 'Transfer completed (destination still ringing)'];
+					}
+
+					return ['success' => false, 'message' => 'Cannot find destination channel'];
+
+				case 'transfer_attended_cancel':
+					// Attended transfer — Cancel: hang up consultation, reconnect caller to operator
+					$parked_uuid = $payload['parked_uuid'] ?? '';
+					$operator_uuid_val = $payload['operator_uuid'] ?? '';
+					$source_ext = $payload['source_extension'] ?? '';
+					if (empty($parked_uuid)) {
+						return ['success' => false, 'message' => 'parked_uuid required'];
+					}
+
+					// Kill the operator's consultation call (also terminates the destination leg)
+					if (!empty($operator_uuid_val)) {
+						event_socket::api("uuid_kill $operator_uuid_val");
+					}
+
+					// Reconnect the parked caller back to the operator's extension
+					if (!empty($source_ext) && !empty($domain_name)) {
+						$originate_cmd = "bgapi originate user/{$source_ext}@{$domain_name} &bridge({$parked_uuid})";
+						$reply = trim((string)event_socket::api($originate_cmd));
+						if (stripos($reply, '-ERR') === false) {
+							$this->info("Attended transfer cancelled: reconnecting $parked_uuid via $source_ext");
+							return ['success' => true, 'message' => 'Transfer cancelled, reconnecting'];
+						}
+					}
+
+					// Fallback: could not reconnect — just kill the parked call
+					event_socket::api("uuid_kill $parked_uuid");
+					$this->warning("Attended transfer cancelled: could not reconnect, killed parked call $parked_uuid");
+					return ['success' => true, 'message' => 'Transfer cancelled'];
 
 				case 'eavesdrop':
 					if (empty($uuid) || empty($destination)) {
@@ -922,6 +1246,9 @@ class operator_panel_service extends base_websocket_system_service implements we
 					}
 					if (empty($domain_name)) {
 						return ['success' => false, 'message' => 'domain_name required'];
+					}
+					if ($this->extension_in_call((string)$uuid, (string)$dest_ext)) {
+						return ['success' => false, 'message' => 'Cannot monitor a call from an extension already on that call'];
 					}
 
 					$mode_token = $action === 'whisper' ? 'whisper' : 'barge';
@@ -992,14 +1319,22 @@ class operator_panel_service extends base_websocket_system_service implements we
 					if (empty($domain_name)) {
 						return ['success' => false, 'message' => 'domain_name required'];
 					}
+					$normalized_domain_name = preg_replace('/:\d+$/', '', (string) $domain_name);
 					$states = [];
 					$reg_json = trim((string) event_socket::api('show registrations as json'));
 					$reg_data = json_decode($reg_json, true);
 					if (is_array($reg_data) && !empty($reg_data['rows']) && is_array($reg_data['rows'])) {
 						foreach ($reg_data['rows'] as $row) {
-							$ext_num = trim((string)($row['reg_user'] ?? ''));
-							$reg_domain = trim((string)($row['realm'] ?? ''));
-							if ($ext_num === '' || $reg_domain !== $domain_name) continue;
+							$ext_num = trim((string) ($row['reg_user'] ?? ''));
+							$reg_domain = preg_replace('/:\d+$/', '', trim((string) ($row['realm'] ?? '')));
+							if (strpos($ext_num, '@') !== false) {
+								[$ext_num, $parsed_domain] = array_pad(explode('@', $ext_num, 2), 2, '');
+								$ext_num = trim((string) $ext_num);
+								if ($reg_domain === '' && $parsed_domain !== '') {
+									$reg_domain = preg_replace('/:\d+$/', '', trim((string) $parsed_domain));
+								}
+							}
+							if ($ext_num === '' || $reg_domain !== $normalized_domain_name) continue;
 							$states[$ext_num] = ($states[$ext_num] ?? 0) + 1;
 						}
 					}
@@ -1067,6 +1402,40 @@ class operator_panel_service extends base_websocket_system_service implements we
 						event_socket::api("conference '$conference_name' $action $member_id $value");
 					}
 					return ['success' => true, 'message' => 'Volume updated'];
+
+				case 'intercept':
+					if (empty($uuid) || empty($destination)) {
+						return ['success' => false, 'message' => 'UUID and destination extension required'];
+					}
+					$dest_ext = $payload['destination_extension'] ?? $destination;
+					if (!preg_match('/^[0-9*#+]+$/', $dest_ext)) {
+						return ['success' => false, 'message' => 'Invalid destination extension'];
+					}
+					if (empty($domain_name)) {
+						return ['success' => false, 'message' => 'domain_name required'];
+					}
+					// Find the A-leg (caller) by querying the B-leg's other_leg_unique_id
+					$a_leg = trim((string)event_socket::api("uuid_getvar $uuid other_leg_unique_id"));
+					if (empty($a_leg) || stripos($a_leg, '-ERR') !== false || $a_leg === '_undef_') {
+						$a_leg = trim((string)event_socket::api("uuid_getvar $uuid bridge_uuid"));
+					}
+					if (empty($a_leg) || stripos($a_leg, '-ERR') !== false || $a_leg === '_undef_') {
+						$a_leg = trim((string)event_socket::api("uuid_getvar $uuid signal_bond"));
+					}
+					if (!empty($a_leg) && stripos($a_leg, '-ERR') === false && $a_leg !== '_undef_') {
+						// Transfer the A-leg to the interceptor's extension
+						$reply = trim((string)event_socket::api("uuid_transfer $a_leg $dest_ext XML $context"));
+						$this->info("Intercept via A-leg transfer: a_leg=$a_leg dest=$dest_ext@$domain_name");
+					} else {
+						// Last resort: transfer the B-leg itself to the interceptor
+						$reply = trim((string)event_socket::api("uuid_transfer $uuid $dest_ext XML $context"));
+						$this->info("Intercept via B-leg transfer: uuid=$uuid dest=$dest_ext@$domain_name");
+					}
+					$this->debug("Intercept command reply: $reply");
+					if (stripos($reply, '-ERR') !== false) {
+						return ['success' => false, 'message' => $reply];
+					}
+					return ['success' => true, 'message' => 'Call intercepted'];
 
 				case 'originate':
 					$source      = $payload['source']      ?? '';
@@ -1228,21 +1597,65 @@ class operator_panel_service extends base_websocket_system_service implements we
 	public function broadcast_agent_stats(): int {
 		$this->debug('Broadcasting agent stats');
 
-		// Retrieve all queues from the database (we need the domain for context)
-		$agents = $this->get_all_agent_stats();
+		if ($this->ws_client === null || !$this->ws_client->is_connected()) {
+			$this->warning('Skipping agent stats broadcast: websocket client not connected');
+			return $this->agent_stats_interval;
+		}
+
+		$domain_name = $this->agent_stats_domain_name;
+		if ($domain_name === '') {
+			$this->debug('Skipping agent stats broadcast: no operator panel domain scope yet');
+			return $this->agent_stats_interval;
+		}
+
+		// Retrieve only queues for the active operator-panel domain.
+		$agents = $this->get_all_agent_stats($domain_name);
 
 		if (empty($agents)) {
+			$this->last_agent_stats_broadcast_at = time();
 			return $this->agent_stats_interval;
+		}
+
+		// Keep the push payload compact; UI only needs these fields for rendering.
+		$broadcast_agents = [];
+		foreach ($agents as $agent) {
+			$broadcast_agents[] = [
+				'agent_name'        => $agent['agent_name'] ?? '',
+				'status'            => $agent['status'] ?? '',
+				'state'             => $agent['state'] ?? '',
+				'calls_answered'    => $agent['calls_answered'] ?? '0',
+				'talk_time'         => $agent['talk_time'] ?? '0',
+				'last_bridge_start' => $agent['last_bridge_start'] ?? '0',
+				'queue_name'        => $agent['queue_name'] ?? '',
+				'queue_extension'   => $agent['queue_extension'] ?? '',
+				'domain_name'       => $agent['domain_name'] ?? '',
+			];
+		}
+
+		$payload_json = json_encode($broadcast_agents);
+		$payload_bytes = ($payload_json === false) ? 0 : strlen($payload_json);
+		if ($payload_bytes > 262144) {
+			$this->warning('Large agent stats payload: ' . $payload_bytes . ' bytes for ' . count($broadcast_agents) . ' agents');
 		}
 
 		$message = new websocket_message();
 		$message
 			->service_name(self::get_service_name())
 			->topic('agent_stats')
-			->payload($agents)
+			->payload($broadcast_agents)
 		;
 
-		websocket_client::send($this->ws_client->socket(), $message);
+		try {
+			$sent = websocket_client::send($this->ws_client->socket(), $message);
+			if (!$sent) {
+				$this->warning('Agent stats broadcast was partially sent; message dropped');
+			}
+		}
+		catch (\Throwable $e) {
+			$this->warning('Agent stats broadcast failed: ' . $e->getMessage());
+		}
+
+		$this->last_agent_stats_broadcast_at = time();
 
 		// Return the interval so the timer reschedules itself
 		return $this->agent_stats_interval;
@@ -1289,8 +1702,16 @@ class operator_panel_service extends base_websocket_system_service implements we
 				continue;
 			}
 
-			$raw = event_socket::api("callcenter_config queue list agents $ext@$domain");
-			if (empty($raw) || strpos($raw, '-ERR') === 0) {
+			$queue_name = $ext . '@' . $domain;
+			$started_at = microtime(true);
+			$raw = $this->run_queue_agent_list_command($queue_name);
+			$elapsed = microtime(true) - $started_at;
+
+			if ($elapsed >= 1.0) {
+				$this->warning("Slow agent-stats query for {$queue_name}: " . round($elapsed, 3) . 's');
+			}
+
+			if (empty($raw) || strpos($raw, '-ERR') === 0 || trim($raw) === '+OK') {
 				continue;
 			}
 
@@ -1329,6 +1750,163 @@ class operator_panel_service extends base_websocket_system_service implements we
 		}
 
 		return $all_agents;
+	}
+
+	/**
+	 * Sanitize a domain name for consistent domain-scoped lookups.
+	 *
+	 * @param string $domain_name
+	 *
+	 * @return string
+	 */
+	public static function sanitize_domain_name(string $domain_name): string {
+		$domain_name = trim($domain_name);
+		if ($domain_name === '') {
+			return '';
+		}
+		return (string)preg_replace('/:\\d+$/', '', $domain_name);
+	}
+
+	/**
+	 * Execute a bounded-time callcenter agent list command for one queue.
+	 *
+	 * @param string $queue_name Queue identifier in format extension@domain.
+	 *
+	 * @return string|false Raw command output or false on failure/timeout.
+	 */
+	private function run_queue_agent_list_command(string $queue_name) {
+		$timeout = max(1, (int)$this->agent_stats_command_timeout);
+		$api_cmd = 'callcenter_config queue list agents ' . $queue_name;
+		$result = $this->query_switch_api_with_timeout($api_cmd, $timeout);
+
+		if ($result === false) {
+			$this->warning('Agent-stats query failed for ' . $queue_name . ' using event socket');
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Execute a FreeSWITCH API command over a dedicated ESL socket.
+	 *
+	 * Creates a new socket connection for each command to ensure that timeouts and errors
+	 * do not affect other commands. This is needed because the event socket can be filled
+	 * with events for other queues, so we connect and then filter them and then disconnect
+	 * to ensure we get the correct response for the command we sent without interference.
+	 *
+	 * @param string $api_cmd
+	 * @param int    $timeout_seconds
+	 *
+	 * @return string|false
+	 */
+	private function query_switch_api_with_timeout(string $api_cmd, int $timeout_seconds) {
+		$host = parent::$config->get('switch.event_socket.host', '127.0.0.1');
+		$port = (int)parent::$config->get('switch.event_socket.port', 8021);
+		$password = parent::$config->get('switch.event_socket.password', 'ClueCon');
+
+		$socket = @stream_socket_client("tcp://{$host}:{$port}", $errno, $errstr, $timeout_seconds);
+		if (!is_resource($socket)) {
+			$this->warning("Unable to connect to event socket {$host}:{$port} ({$errno}) {$errstr}");
+			return false;
+		}
+
+		stream_set_timeout($socket, $timeout_seconds);
+		stream_set_blocking($socket, true);
+
+		try {
+			$auth_request = $this->read_event_socket_message($socket);
+			if ($auth_request === false || ($auth_request['headers']['Content-Type'] ?? '') !== 'auth/request') {
+				$this->warning('Event socket auth request was not received in time');
+				return false;
+			}
+
+			if (@fwrite($socket, "auth {$password}\n\n") === false) {
+				$this->warning('Failed to write event socket auth request');
+				return false;
+			}
+
+			$auth_reply = $this->read_event_socket_message($socket);
+			if ($auth_reply === false || ($auth_reply['headers']['Reply-Text'] ?? '') !== '+OK accepted') {
+				$this->warning('Event socket authentication failed');
+				return false;
+			}
+
+			if (@fwrite($socket, "api {$api_cmd}\n\n") === false) {
+				$this->warning('Failed to write event socket API command');
+				return false;
+			}
+
+			$reply = $this->read_event_socket_message($socket);
+			if ($reply === false) {
+				$this->warning('Timed out waiting for event socket API response');
+				return false;
+			}
+
+			return $reply['body'] ?? '';
+		}
+		finally {
+			if (is_resource($socket)) {
+				@fclose($socket);
+			}
+		}
+	}
+
+	/**
+	 * Read one ESL message (headers + optional body) with stream timeout enforcement.
+	 *
+	 * This is similar to the event_socket read function but also returns the headers
+	 * as an associative array for easier processing of auth requests and API responses
+	 * for agent stats.
+	 *
+	 * @param resource $socket
+	 *
+	 * @return array|false
+	 */
+	private function read_event_socket_message($socket) {
+		$headers = [];
+		while (true) {
+			$line = fgets($socket);
+			if ($line === false) {
+				$meta = stream_get_meta_data($socket);
+				if (!empty($meta['timed_out'])) {
+					return false;
+				}
+				if (feof($socket)) {
+					return false;
+				}
+				continue;
+			}
+
+			$line = rtrim($line, "\r\n");
+			if ($line === '') {
+				break;
+			}
+
+			$parts = explode(':', $line, 2);
+			if (count($parts) === 2) {
+				$headers[trim($parts[0])] = trim($parts[1]);
+			}
+		}
+
+		$body = '';
+		$content_length = (int)($headers['Content-Length'] ?? 0);
+		if ($content_length > 0) {
+			$remaining = $content_length;
+			while ($remaining > 0) {
+				$chunk = fread($socket, $remaining);
+				if ($chunk === false || $chunk === '') {
+					$meta = stream_get_meta_data($socket);
+					if (!empty($meta['timed_out']) || feof($socket)) {
+						return false;
+					}
+					continue;
+				}
+				$body .= $chunk;
+				$remaining -= strlen($chunk);
+			}
+		}
+
+		return ['headers' => $headers, 'body' => $body];
 	}
 
 	/**
@@ -1390,6 +1968,12 @@ class operator_panel_service extends base_websocket_system_service implements we
 	 * @return void
 	 */
 	private function on_callcenter_maintenance(event_message $event_message): void {
+		$now = time();
+		if (($now - $this->last_agent_stats_broadcast_at) < $this->agent_stats_min_broadcast_spacing) {
+			$this->debug('callcenter::maintenance skipped - too soon since last broadcast');
+			return;
+		}
+
 		$this->debug('callcenter::maintenance — triggering immediate agent stats broadcast');
 		$this->broadcast_agent_stats();
 		// Note: the periodic timer continues independently; no reschedule needed here.
