@@ -48,6 +48,7 @@
 	$search = $_GET["search"] ?? '';
 	$show = $_GET["show"] ?? '';
 	$result_count = 0;
+	$hidden_call_recording_uuid = call_recordings::hidden_call_recording_uuid();
 
 //get the http post data
 	if (!empty($_POST['call_recordings']) && is_array($_POST['call_recordings'])) {
@@ -119,6 +120,8 @@
 	$sql .= "from view_call_recordings as r, v_domains as d ";
 	//$sql .= "from v_call_recordings as r, v_domains as d ";
 	$sql .= "where true ";
+	$sql .= "and r.call_recording_uuid <> :hidden_call_recording_uuid ";
+	$parameters['hidden_call_recording_uuid'] = $hidden_call_recording_uuid;
 	if ($show != "all" || !permission_exists('call_recording_all')) {
 		$sql .= "and r.domain_uuid = :domain_uuid ";
 		$parameters['domain_uuid'] = $_SESSION['domain_uuid'];
@@ -267,7 +270,7 @@
 				echo "	</td>\n";
 			}
 			if ($show == "all" && permission_exists('call_recording_all')) {
-				echo "	<td class='hide-sm-dn shrink'>".escape($row['domain_name'])."</td>\n";
+				echo "	<td class='overflow hide-sm-dn shrink'>".escape($row['domain_name'])."</td>\n";
 			}
 			echo "	<td class='hide-sm-dn shrink'>".escape($row['caller_id_name'])."</td>\n";
 			echo "	<td class='shrink'>".escape(format_phone(substr($row['caller_id_number'], 0, 20)))."</td>\n";

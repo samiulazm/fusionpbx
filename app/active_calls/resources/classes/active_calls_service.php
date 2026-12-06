@@ -740,9 +740,8 @@ class active_calls_service extends service implements websocket_service_interfac
 			$this->debug("MESSAGE: $message");
 			// Map the switch callstate to the answer_state used by CHANNEL_CALLSTATE events
 			$message->event_name = 'CHANNEL_CALLSTATE';
-			$switch_callstate = strtolower($call['callstate'] ?? 'ringing');
-			$message->answer_state = ($switch_callstate === 'active') ? 'answered' : $switch_callstate;
-			$message->channel_call_state = strtoupper($switch_callstate);
+			$message->answer_state = 'active';
+			$message->channel_call_state = 'ACTIVE';
 			$message->unique_id = $call['uuid'];
 			$message->call_direction = $call['direction'];
 
